@@ -1,6 +1,6 @@
 """
-Job Monitor Bot - searches Google (via Serper.dev) for new remote job postings
-and sends Telegram notifications.
+Job Monitor Bot - searches Google (via Serper.dev) and the Startup Jobs API for new
+job postings and sends Telegram notifications.
 Features: async search, retry logic, YAML config, structured logging, heartbeat alerts
 """
 
@@ -16,7 +16,7 @@ import random
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -37,6 +37,10 @@ TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '')
 
 # Serper.dev — Google search results via a single API key (no Cloud project/CSE).
 SERPER_API_KEY = os.getenv('SERPER_API_KEY', '')
+
+# Startup Jobs API — free key from https://startup.jobs/account/api_keys (starts with sj_).
+STARTUPJOBS_API_KEY = os.getenv('STARTUPJOBS_API_KEY', '')
+STARTUPJOBS_API_URL = 'https://api.startup.jobs/v1/jobs'
 
 # ============= LOAD YAML CONFIG =============
 CONFIG_PATH = Path(__file__).parent / 'sites_config.yaml'
@@ -67,6 +71,8 @@ def load_google_search_config() -> dict:
 CONFIG = load_config()
 REQUEST_CONFIG = CONFIG.get('request', {})
 LOCATION_FILTER_CONFIG = CONFIG.get('location_filter', {})
+TITLE_FILTER_CONFIG = CONFIG.get('title_filter', {}) or {}
+STARTUPJOBS_CONFIG = CONFIG.get('startup_jobs', {}) or {}
 NOTIFICATIONS_CONFIG = CONFIG.get('notifications', {})
 TIMEOUT = REQUEST_CONFIG.get('timeout', 15)
 MAX_RETRIES = REQUEST_CONFIG.get('max_retries', 3)
@@ -75,6 +81,7 @@ RETRY_MAX_DELAY = REQUEST_CONFIG.get('retry_max_delay', 10.0)
 CONCURRENT_LIMIT = REQUEST_CONFIG.get('concurrent_limit', 10)
 SEEN_JOBS_MAX = REQUEST_CONFIG.get('seen_jobs_max', 5000)
 SEEN_JOBS_TTL_DAYS = REQUEST_CONFIG.get('seen_jobs_ttl_days', 90)
+SEEN_TITLES_TTL_DAYS = REQUEST_CONFIG.get('seen_titles_ttl_days', 30)
 TELEGRAM_MAX_RETRIES = REQUEST_CONFIG.get('telegram_max_retries', 3)
 TELEGRAM_RETRY_BASE_DELAY = REQUEST_CONFIG.get('telegram_retry_base_delay', 1.0)
 TELEGRAM_RETRY_MAX_DELAY = REQUEST_CONFIG.get('telegram_retry_max_delay', 10.0)
@@ -89,24 +96,194 @@ SENSITIVE_QUERY_KEYS = {
 }
 
 
+TRACKING_QUERY_KEYS = {
+    'ref', 'source', 'fbclid', 'gclid',
+    'gh_src',                                          # Greenhouse
+    'lever-source', 'lever-source[]', 'lever-origin',  # Lever
+}
+
+# Greenhouse serves the same board on two hostnames; collapse them so one posting has one URL.
+GREENHOUSE_HOST_ALIASES = {
+    'job-boards.greenhouse.io': 'boards.greenhouse.io',
+    'job-boards.eu.greenhouse.io': 'boards.eu.greenhouse.io',
+}
+
+# "Apply" sub-pages are the same posting as the job page itself.
+APPLY_PAGE_SUFFIXES = (
+    ('lever.co', '/apply'),
+    ('ashbyhq.com', '/application'),
+    ('workable.com', '/apply'),
+)
+
+
+def _host_is(host: str, domain: str) -> bool:
+    """True if host is domain or a subdomain of it (so 'clever.co' is not 'lever.co')."""
+    return host == domain or host.endswith('.' + domain)
+
+
 def normalize_job_url(url: str) -> str:
     """Canonicalize a URL for dedup: lowercase scheme/host, drop the fragment, the trailing
-    slash, and tracking query params. Two links to the same posting collapse to one string."""
+    slash, and tracking query params, and fold board-specific variants of the same posting
+    (Greenhouse host aliases and embed links, Lever/Ashby/Workable apply pages) together.
+    Two links to the same posting collapse to one string."""
     if not url:
         return ''
     try:
         parts = urlsplit(url.strip())
         netloc = parts.netloc.lower()
+        netloc = GREENHOUSE_HOST_ALIASES.get(netloc, netloc)
         path = parts.path.rstrip('/') or '/'
+        query_pairs = parse_qsl(parts.query, keep_blank_values=True)
+
+        # boards.greenhouse.io/embed/job_app?for=acme&token=123 -> boards.greenhouse.io/acme/jobs/123
+        if _host_is(netloc, 'greenhouse.io') and path.lower() == '/embed/job_app':
+            params = dict(query_pairs)
+            if params.get('for') and params.get('token'):
+                path = f"/{params['for']}/jobs/{params['token']}"
+                query_pairs = []
+
+        for domain, suffix in APPLY_PAGE_SUFFIXES:
+            if _host_is(netloc, domain) and path.lower().endswith(suffix):
+                path = path[: -len(suffix)] or '/'
+                break
+
         clean_query = []
-        for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        for key, value in query_pairs:
             lowered = key.lower()
-            if lowered.startswith('utm_') or lowered in {'ref', 'source', 'fbclid', 'gclid'}:
+            if lowered.startswith('utm_') or lowered in TRACKING_QUERY_KEYS:
                 continue
             clean_query.append((key, value))
         return urlunsplit((parts.scheme.lower(), netloc, path, urlencode(clean_query), ''))
     except Exception:
         return url.strip()
+
+
+def company_slug_from_url(url: str) -> str:
+    """The company's board slug from a job-board URL, e.g. jobs.lever.co/<acme>/…, or ''."""
+    try:
+        parts = urlsplit(url)
+    except Exception:
+        return ''
+    host = parts.netloc.lower()
+    segments = [s for s in parts.path.split('/') if s]
+    if (
+        _host_is(host, 'greenhouse.io')
+        or _host_is(host, 'lever.co')
+        or _host_is(host, 'ashbyhq.com')
+        or host == 'apply.workable.com'
+    ):
+        return segments[0] if segments and segments[0].lower() != 'embed' else ''
+    if _host_is(host, 'wellfound.com') and len(segments) >= 2 and segments[0] == 'company':
+        return segments[1]
+    if _host_is(host, 'recruitee.com') or _host_is(host, 'applytojob.com'):
+        subdomain = host.split('.')[0]
+        return '' if subdomain in {'www', 'app', 'jobs', 'careers'} else subdomain
+    return ''
+
+
+def _squash(text: str) -> str:
+    return re.sub(r'[^a-z0-9]', '', (text or '').lower())
+
+
+def _prettify_slug(slug: str) -> str:
+    return ' '.join(word.capitalize() for word in re.split(r'[-_]+', slug) if word)
+
+
+def _looks_like_company(part: str, slug_key: str) -> bool:
+    """Does this title fragment name the company whose board slug is slug_key?"""
+    squashed = _squash(part)
+    if not squashed or not slug_key:
+        return False
+    if squashed == slug_key:
+        return True
+    shorter, longer = sorted((squashed, slug_key), key=len)
+    return len(shorter) >= 4 and longer.startswith(shorter)
+
+
+# Google sometimes appends the board's own name to a result title ("… - Lever").
+BOARD_NAME_KEYS = {
+    'greenhouse', 'lever', 'ashby', 'workable', 'wellfound', 'recruitee', 'jazzhr', 'applytojob',
+}
+TITLE_SEPARATOR_RE = re.compile(r'\s+(?:-|–|—|\||@|·)\s+')
+GREENHOUSE_TITLE_RE = re.compile(r'^job application for\s+(.+)\s+at\s+(.+)$', re.IGNORECASE)
+
+
+def split_title_and_company(raw_title: str, url: str) -> tuple[str, str]:
+    """Split a search-result title into (role, company).
+
+    Boards order these differently: Lever uses "Company - Role", Greenhouse "Job Application
+    for Role at Company", others "Role - Company". The company's slug in the URL tells us which
+    fragment is the company; when no fragment matches it, the prettified slug is used instead.
+    """
+    title = ' '.join((raw_title or '').split())
+    slug = company_slug_from_url(url)
+
+    greenhouse = GREENHOUSE_TITLE_RE.match(title)
+    if greenhouse:
+        role = greenhouse.group(1).strip()
+        company = greenhouse.group(2).strip().rstrip('.… ')
+        return role, company or _prettify_slug(slug)
+
+    parts = [p.strip() for p in TITLE_SEPARATOR_RE.split(title) if p.strip()]
+    parts = [p for p in parts if _squash(p) not in BOARD_NAME_KEYS] or parts
+    slug_key = _squash(slug)
+
+    if slug_key:
+        if len(parts) > 1:
+            for i, part in enumerate(parts):
+                if _looks_like_company(part, slug_key):
+                    return ' - '.join(parts[:i] + parts[i + 1:]), part
+        return ' - '.join(parts), _prettify_slug(slug)
+
+    # Unknown board: fall back to the common "Role - Company" convention.
+    if len(parts) > 1:
+        return ' - '.join(parts[:-1]), parts[-1]
+    return title, ''
+
+
+def normalize_for_match(text: str) -> str:
+    """Lowercase, turn punctuation into spaces and pad with spaces, so phrase matching is
+    whole-word and ignores punctuation: "Remote (US)", "Remote - US" and "remote, us" all
+    become " remote us ", and "india" never matches inside "Indiana"."""
+    return ' ' + ' '.join(re.sub(r'[^a-z0-9]+', ' ', (text or '').lower()).split()) + ' '
+
+
+def compile_phrases(terms: list[str]) -> list[tuple[str, str]]:
+    """Pair each configured term with its normalized, space-padded form for matching."""
+    compiled = []
+    for term in terms:
+        normalized = normalize_for_match(term)
+        if normalized.strip():
+            compiled.append((term, normalized))
+    return compiled
+
+
+def first_matching_phrase(text: str, phrases: list[tuple[str, str]]) -> Optional[str]:
+    haystack = normalize_for_match(text)
+    for term, normalized in phrases:
+        if normalized in haystack:
+            return term
+    return None
+
+
+COMPANY_SUFFIXES = {
+    'inc', 'llc', 'ltd', 'limited', 'gmbh', 'corp', 'corporation', 'co', 'plc', 'ag', 'bv',
+    'sa', 'sas', 'srl', 'ab', 'oy', 'hq',
+}
+
+
+def title_company_key(title: str, company: str) -> str:
+    """Source-independent key for "this role at this company", so the same opening found on
+    Greenhouse via Google and again on startup.jobs (which copies ATS listings) is sent once.
+    Returns '' when the company is unknown (no cross-source dedup is possible then)."""
+    words = normalize_for_match(company).split()
+    while words and words[-1] in COMPANY_SUFFIXES:
+        words.pop()
+    company_key = ''.join(words)
+    role_key = _squash(title)
+    if not company_key or not role_key:
+        return ''
+    return 't:' + hashlib.md5(f"{company_key}|{role_key}".encode()).hexdigest()
 
 
 def redact_url(url: str) -> str:
@@ -232,6 +409,39 @@ class AsyncHTTPClient:
         error_state: Optional[dict[str, Any]] = None,
     ) -> Optional[dict]:
         """POST a JSON body and return the parsed JSON response (or None on failure)."""
+        return await self._request_json(
+            'POST', url, json_payload=payload, headers=headers,
+            max_retries_override=max_retries_override,
+            fail_fast_on_rate_limit=fail_fast_on_rate_limit, error_state=error_state,
+        )
+
+    async def get_json(
+        self,
+        url: str,
+        params: Optional[dict[str, Any]] = None,
+        headers: Optional[dict[str, str]] = None,
+        max_retries_override: Optional[int] = None,
+        fail_fast_on_rate_limit: bool = False,
+        error_state: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict]:
+        """GET with query params and return the parsed JSON response (or None on failure)."""
+        return await self._request_json(
+            'GET', url, params=params, headers=headers,
+            max_retries_override=max_retries_override,
+            fail_fast_on_rate_limit=fail_fast_on_rate_limit, error_state=error_state,
+        )
+
+    async def _request_json(
+        self,
+        method: str,
+        url: str,
+        json_payload: Optional[dict[str, Any]] = None,
+        params: Optional[dict[str, Any]] = None,
+        headers: Optional[dict[str, str]] = None,
+        max_retries_override: Optional[int] = None,
+        fail_fast_on_rate_limit: bool = False,
+        error_state: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict]:
         attempts = max(1, int(max_retries_override if max_retries_override is not None else MAX_RETRIES))
         safe_url = redact_url(url)
         merged_headers = dict(self.headers)
@@ -249,7 +459,9 @@ class AsyncHTTPClient:
             for attempt in range(attempts):
                 try:
                     await self._apply_domain_throttle(domain)
-                    async with session.post(url, json=payload, headers=merged_headers) as response:
+                    async with session.request(
+                        method, url, json=json_payload, params=params, headers=merged_headers
+                    ) as response:
                         if error_state is not None:
                             error_state.update({'status': response.status})
                         if response.status == 200:
@@ -298,20 +510,20 @@ class AsyncHTTPClient:
                     last_error = "timeout"
                     if error_state is not None:
                         error_state.update({'last_error': last_error})
-                    logger.warning(f"Timeout posting to {safe_url} (attempt {attempt + 1}/{attempts})")
+                    logger.warning(f"Timeout on {method} {safe_url} (attempt {attempt + 1}/{attempts})")
                 except aiohttp.ClientError as e:
                     last_error = str(e)
                     if error_state is not None:
                         error_state.update({'last_error': last_error})
-                    logger.warning(f"Client error posting to {safe_url}: {e} (attempt {attempt + 1}/{attempts})")
+                    logger.warning(f"Client error on {method} {safe_url}: {e} (attempt {attempt + 1}/{attempts})")
                 except Exception as e:
-                    logger.error(f"Unexpected error posting to {safe_url}: {e}")
+                    logger.error(f"Unexpected error on {method} {safe_url}: {e}")
                     return None
 
                 if attempt < attempts - 1:
                     await asyncio.sleep(min(RETRY_BASE_DELAY * (2 ** attempt), RETRY_MAX_DELAY))
 
-            logger.error(f"Failed to POST {safe_url} after {attempts} attempts: {last_error}")
+            logger.error(f"Failed {method} {safe_url} after {attempts} attempts: {last_error}")
             if error_state is not None:
                 error_state.update({'last_error': last_error})
             return None
@@ -322,7 +534,12 @@ http_client = AsyncHTTPClient()
 class JobSiteScraper:
     def __init__(self, seen_jobs_file: str = 'seen_jobs.json'):
         self.seen_jobs_file = seen_jobs_file
+        # Small cross-run state (alert dedup, last heartbeat day), stored alongside seen jobs.
+        self.state: dict[str, Any] = {}
+        # Company+title keys of sent jobs, for dedup across sources (see title_company_key).
+        self.seen_titles: dict[str, float] = {}
         self.seen_jobs = self.load_seen_jobs()
+        # URL ids and company+title keys already handled in this run.
         self.pending_job_ids: set[str] = set()
         self.location_filter_mode = str(
             LOCATION_FILTER_CONFIG.get('location_filter_mode', 'strict_remote_with_exception')
@@ -370,88 +587,132 @@ class JobSiteScraper:
             LOCATION_FILTER_CONFIG.get('accept_unspecified_location', False)
         )
         # Always-on exclude list (independent of location_filter_mode): drop results whose
-        # title/snippet mentions any of these as a WHOLE WORD. Whole-word matching keeps
-        # "india" from nuking "Indiana"/"Indianapolis".
+        # title/snippet mentions any of these as whole words, ignoring case and punctuation.
+        # Whole-word matching keeps "india" from nuking "Indiana"/"Indianapolis".
         self.exclude_location_terms = coerce_string_list(
             LOCATION_FILTER_CONFIG.get('exclude_location_terms'), []
         )
-        self._exclude_location_patterns = [
-            re.compile(rf'(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])')
-            for term in self.exclude_location_terms
-        ]
+        self._exclude_location_phrases = compile_phrases(self.exclude_location_terms)
+        # Title filter: when non-empty, only results whose role title contains one of these
+        # (whole words, ignoring case and punctuation) are sent.
+        self.title_must_include_any = coerce_string_list(
+            TITLE_FILTER_CONFIG.get('title_must_include_any'), []
+        )
+        self._title_phrases = compile_phrases(self.title_must_include_any)
+        # Drop jobs whose structured country (from sources that provide one, e.g. Startup
+        # Jobs) is in this list.
+        self.exclude_country_codes = {
+            code.upper() for code in coerce_string_list(
+                LOCATION_FILTER_CONFIG.get('exclude_country_codes'), []
+            )
+        }
         self.metrics = {
             'google_queries_available': 0,
             'google_queries_executed': 0,
-            'google_queries_skipped_by_budget': 0,
             'google_rate_limited': 0,
             'google_stopped_early_reason': '',
             'google_last_error': '',
+            'jobs_rejected_title': 0,
             'jobs_rejected_location': 0,
             'jobs_excluded_location': 0,
+            'jobs_excluded_country': 0,
+            'jobs_duplicate_across_sources': 0,
             'jobs_accepted_exception': 0,
+            'startupjobs_requests': 0,
+            'startupjobs_last_error': '',
         }
-    
+
+    @staticmethod
+    def _parse_seen_dict(payload: Any, now: float) -> dict[str, float]:
+        if isinstance(payload, list):
+            return {job_id: now for job_id in payload if isinstance(job_id, str)}
+        seen: dict[str, float] = {}
+        if isinstance(payload, dict):
+            for job_id, ts in payload.items():
+                if isinstance(job_id, str):
+                    try:
+                        seen[job_id] = float(ts)
+                    except (TypeError, ValueError):
+                        seen[job_id] = now
+        return seen
+
     def load_seen_jobs(self) -> dict[str, float]:
+        """Load seen job IDs (plus company+title keys and the cross-run state). Accepts the
+        current format {"version": 2, "seen": {id: ts}, "seen_titles": {key: ts},
+        "state": {...}} and the older bare {id: ts} / [id]."""
         try:
             if os.path.exists(self.seen_jobs_file):
                 with open(self.seen_jobs_file, 'r') as f:
                     payload = json.load(f)
-                    now = time.time()
-                    if isinstance(payload, list):
-                        return {job_id: now for job_id in payload if isinstance(job_id, str)}
-                    if isinstance(payload, dict):
-                        seen: dict[str, float] = {}
-                        for job_id, ts in payload.items():
-                            if isinstance(job_id, str):
-                                try:
-                                    seen[job_id] = float(ts)
-                                except (TypeError, ValueError):
-                                    seen[job_id] = now
-                        return seen
+                now = time.time()
+                if isinstance(payload, dict) and isinstance(payload.get('seen'), dict):
+                    state = payload.get('state')
+                    self.state = state if isinstance(state, dict) else {}
+                    self.seen_titles = self._parse_seen_dict(payload.get('seen_titles'), now)
+                    payload = payload['seen']
+                return self._parse_seen_dict(payload, now)
             return {}
         except Exception as e:
             logger.error(f"Error loading seen jobs: {e}")
             return {}
-    
+
     def save_seen_jobs(self):
         try:
             self._prune_seen_jobs()
             with open(self.seen_jobs_file, 'w') as f:
-                json.dump(self.seen_jobs, f)
+                json.dump({
+                    'version': 2,
+                    'seen': self.seen_jobs,
+                    'seen_titles': self.seen_titles,
+                    'state': self.state,
+                }, f)
             logger.info(f"Saved {len(self.seen_jobs)} seen jobs")
         except Exception as e:
             logger.error(f"Error saving seen jobs: {e}")
 
-    def _prune_seen_jobs(self):
-        if not self.seen_jobs:
-            return
+    @staticmethod
+    def _prune(entries: dict[str, float], ttl_days: float) -> dict[str, float]:
         now = time.time()
-        ttl_seconds = SEEN_JOBS_TTL_DAYS * 24 * 60 * 60
-        self.seen_jobs = {
-            job_id: ts
-            for job_id, ts in self.seen_jobs.items()
-            if now - ts <= ttl_seconds
-        }
-        if len(self.seen_jobs) > SEEN_JOBS_MAX:
-            newest_first = sorted(self.seen_jobs.items(), key=lambda item: item[1], reverse=True)
-            self.seen_jobs = dict(newest_first[:SEEN_JOBS_MAX])
-    
+        ttl_seconds = ttl_days * 24 * 60 * 60
+        kept = {key: ts for key, ts in entries.items() if now - ts <= ttl_seconds}
+        if len(kept) > SEEN_JOBS_MAX:
+            newest_first = sorted(kept.items(), key=lambda item: item[1], reverse=True)
+            kept = dict(newest_first[:SEEN_JOBS_MAX])
+        return kept
+
+    def _prune_seen_jobs(self):
+        self.seen_jobs = self._prune(self.seen_jobs, SEEN_JOBS_TTL_DAYS)
+        # Shorter window: a company re-posting the same title months later is a new opening.
+        self.seen_titles = self._prune(self.seen_titles, SEEN_TITLES_TTL_DAYS)
+
     def generate_job_id(self, url: str) -> str:
         # Dedup on the normalized URL alone — it uniquely identifies a posting and is
         # immune to Google title/snippet drift and trailing-slash/host-case variants.
         return hashlib.md5(normalize_job_url(url).encode()).hexdigest()
-    
+
     def is_new_job(self, job_id: str) -> bool:
         return job_id not in self.seen_jobs and job_id not in self.pending_job_ids
-    
+
+    def is_duplicate_role(self, title_key: str) -> bool:
+        """Same role at the same company already sent (or queued) via another URL/source."""
+        return bool(title_key) and (
+            title_key in self.seen_titles or title_key in self.pending_job_ids
+        )
+
     def queue_job_id(self, job_id: str):
         self.pending_job_ids.add(job_id)
 
-    def mark_jobs_as_seen(self, job_ids: list[str]):
+    def mark_jobs_as_seen(self, jobs: list[dict]):
         now = time.time()
-        for job_id in job_ids:
-            self.seen_jobs[job_id] = now
-            self.pending_job_ids.discard(job_id)
+        for job in jobs:
+            job_id = job.get('id')
+            if job_id:
+                self.seen_jobs[job_id] = now
+                self.pending_job_ids.discard(job_id)
+            title_key = job.get('title_key')
+            if title_key:
+                self.seen_titles[title_key] = now
+                self.pending_job_ids.discard(title_key)
 
     @staticmethod
     def _contains_any_term(text: str, terms: list[str]) -> bool:
@@ -461,9 +722,7 @@ class JobSiteScraper:
         if self.location_filter_mode != 'strict_remote_with_exception':
             return {'accepted': True, 'accepted_by_exception': False, 'reason': 'filter_disabled'}
 
-        title = str(job.get('title', '')).lower()
-        description = str(job.get('description', '')).lower()
-        searchable = f"{title} {description}"
+        searchable = self._job_text(job).lower()
 
         has_remote = self._contains_any_term(searchable, self.location_remote_terms)
         has_hybrid = self._contains_any_term(searchable, self.location_hybrid_terms)
@@ -487,15 +746,22 @@ class JobSiteScraper:
         return {'accepted': False, 'accepted_by_exception': False, 'reason': 'location_unspecified_without_exception'}
 
     def matched_exclude_term(self, job: dict) -> Optional[str]:
-        """Return the first exclude term appearing as a whole word in the title/snippet, else
+        """Return the first exclude term appearing as whole words in the title/snippet, else
         None. Applied to every result regardless of location_filter_mode."""
-        if not self._exclude_location_patterns:
+        if not self._exclude_location_phrases:
             return None
-        searchable = f"{job.get('title', '')} {job.get('description', '')}".lower()
-        for term, pattern in zip(self.exclude_location_terms, self._exclude_location_patterns):
-            if pattern.search(searchable):
-                return term
-        return None
+        return first_matching_phrase(self._job_text(job), self._exclude_location_phrases)
+
+    @staticmethod
+    def _job_text(job: dict) -> str:
+        """Title + snippet + structured location (when the source has one), for matching."""
+        return f"{job.get('title', '')} {job.get('description', '')} {job.get('location_text', '')}"
+
+    def title_passes_filter(self, title: str) -> bool:
+        """True when no title filter is configured or the role title names one of its terms."""
+        if not self._title_phrases:
+            return True
+        return first_matching_phrase(title, self._title_phrases) is not None
 
     def location_hint(self, job: dict) -> str:
         """Short location label for the Telegram message, independent of the filter mode
@@ -522,15 +788,19 @@ class JobSiteScraper:
             "Operational Metrics:\n"
             f"  google_queries_available={self.metrics['google_queries_available']}\n"
             f"  google_queries_executed={self.metrics['google_queries_executed']}\n"
-            f"  google_queries_skipped_by_budget={self.metrics['google_queries_skipped_by_budget']}\n"
             f"  google_rate_limited={self.metrics['google_rate_limited']}\n"
             f"  google_stopped_early_reason={self.metrics['google_stopped_early_reason'] or 'none'}\n"
             f"  google_last_error={self.metrics['google_last_error'] or 'none'}\n"
+            f"  jobs_rejected_title={self.metrics['jobs_rejected_title']}\n"
             f"  jobs_rejected_location={self.metrics['jobs_rejected_location']}\n"
             f"  jobs_excluded_location={self.metrics['jobs_excluded_location']}\n"
-            f"  jobs_accepted_exception={self.metrics['jobs_accepted_exception']}"
+            f"  jobs_excluded_country={self.metrics['jobs_excluded_country']}\n"
+            f"  jobs_duplicate_across_sources={self.metrics['jobs_duplicate_across_sources']}\n"
+            f"  jobs_accepted_exception={self.metrics['jobs_accepted_exception']}\n"
+            f"  startupjobs_requests={self.metrics['startupjobs_requests']}\n"
+            f"  startupjobs_last_error={self.metrics['startupjobs_last_error'] or 'none'}"
         )
-    
+
     def _handle_search_item(
         self,
         raw_title: str,
@@ -540,41 +810,62 @@ class JobSiteScraper:
         site_name: str,
         jobs: list[dict],
     ):
-        """Process one Serper search result into a job, applying the location filter and
-        dedup. Mutates `jobs` and metrics in place. The search query is the keyword authority,
-        so there is no title/snippet keyword re-check here."""
-        title = (raw_title or '').strip()
+        """Turn one Serper search result into a job and pass it through _consider_job."""
         job_url = normalize_job_url(raw_link or '')
-        if not title or not job_url:
+        if not (raw_title or '').strip() or not job_url:
+            return
+        title, company = split_title_and_company(raw_title, job_url)
+        if not title:
             return
 
-        company = ''
-        if ' - ' in title:
-            parts = title.rsplit(' - ', 1)
-            if len(parts) == 2:
-                title, company = parts[0].strip(), parts[1].strip()
-        elif ' | ' in title:
-            parts = title.rsplit(' | ', 1)
-            if len(parts) == 2:
-                title, company = parts[0].strip(), parts[1].strip()
-
-        job = {
+        self._consider_job({
             'title': title,
             'company': company,
             'url': job_url,
             'source': source_label,
             'description': snippet or '',
-        }
-        job_id = self.generate_job_id(job_url)
+        }, site_name, jobs)
+
+    def _consider_job(self, job: dict, site_name: str, jobs: list[dict]):
+        """Apply dedup, the country and phrase exclude lists, the title filter, cross-source
+        dedup and the location filter to one job; append it to `jobs` if it passes. Mutates
+        `jobs` and metrics in place."""
+        title = job['title']
+        job_id = self.generate_job_id(job['url'])
 
         if not self.is_new_job(job_id):
             return
 
-        excluded_term = self.matched_exclude_term(job)
+        country_code = str(job.get('country_code') or '').upper()
+        if country_code and country_code in self.exclude_country_codes:
+            self.metrics['jobs_excluded_country'] += 1
+            self.queue_job_id(job_id)
+            logger.info(f"{site_name}: Excluded (country {country_code}): {title[:120]}")
+            return
+
+        # Sources with a structured location (Startup Jobs) are filtered by country code only;
+        # the phrase list is for Google titles/snippets, where no country is available.
+        excluded_term = None if job.get('location_is_structured') else self.matched_exclude_term(job)
         if excluded_term:
             self.metrics['jobs_excluded_location'] += 1
             self.queue_job_id(job_id)  # don't re-evaluate/re-count this URL again this run
             logger.info(f"{site_name}: Excluded (matched '{excluded_term}'): {title[:120]}")
+            return
+
+        if not self.title_passes_filter(title):
+            self.metrics['jobs_rejected_title'] += 1
+            self.queue_job_id(job_id)
+            logger.info(f"{site_name}: Rejected by title filter: {title[:120]}")
+            return
+
+        title_key = title_company_key(title, job.get('company', ''))
+        if self.is_duplicate_role(title_key):
+            self.metrics['jobs_duplicate_across_sources'] += 1
+            self.queue_job_id(job_id)
+            logger.info(
+                f"{site_name}: Skipped (same role already sent from another source): "
+                f"{title[:80]} @ {job.get('company', '')[:40]}"
+            )
             return
 
         location_result = self.classify_location(job)
@@ -588,17 +879,21 @@ class JobSiteScraper:
         if location_result['accepted_by_exception']:
             self.metrics['jobs_accepted_exception'] += 1
         job['id'] = job_id
+        job['title_key'] = title_key
         job['location_reason'] = location_result['reason']
-        job['location_hint'] = self.location_hint(job)
+        if not job.get('location_hint'):
+            job['location_hint'] = self.location_hint(job)
         jobs.append(job)
         self.queue_job_id(job_id)
+        if title_key:
+            self.queue_job_id(title_key)
 
     # ============= SERPER.DEV (GOOGLE RESULTS VIA SINGLE API KEY) =============
     async def scrape_serper_search(self) -> list[dict]:
-        """Search for jobs via Serper.dev (real Google results, one API key, no CSE).
+        """Search for jobs via Serper.dev (real Google results, one API key).
 
-        Reuses the same keyword/site queries, rotation budget, and filtering as the
-        Google CSE path; only the transport (POST + X-API-KEY) and freshness param differ.
+        Sends one combined (site:a OR site:b …) query per keyword (per country, if any are
+        configured) and runs every result through _handle_search_item.
         """
         jobs = []
         site_name = "SerperSearch"
@@ -745,6 +1040,131 @@ class JobSiteScraper:
 
         return jobs
 
+    # ============= STARTUP JOBS API =============
+    async def scrape_startup_jobs(self) -> list[dict]:
+        """Fetch recent jobs from the Startup Jobs API (api.startup.jobs, free API key).
+
+        One search per `search_terms` entry (matches job titles and company names), newest
+        first, limited to the last `lookback_days`. Scraped listings reach the API about 24h
+        after they go live, so the lookback deliberately overlaps earlier runs; seen-jobs
+        dedup drops the repeats. Per the API terms, the Telegram message links the job title
+        to the job's startup.jobs `url` and credits "Startup Jobs" as the source.
+        """
+        jobs: list[dict] = []
+        site_name = "StartupJobs"
+        cfg = STARTUPJOBS_CONFIG
+
+        if not cfg.get('enabled', False):
+            logger.debug(f"{site_name}: Disabled in config")
+            return jobs
+        if not STARTUPJOBS_API_KEY:
+            health_tracker.record_failure(
+                site_name,
+                "STARTUPJOBS_API_KEY missing (free key: https://startup.jobs/account/api_keys)",
+            )
+            logger.warning(f"{site_name}: Skipped (no STARTUPJOBS_API_KEY)")
+            return jobs
+
+        terms = [str(t).strip() for t in (cfg.get('search_terms') or []) if str(t).strip()]
+        if not terms:
+            logger.warning(f"{site_name}: No search_terms configured")
+            return jobs
+        lookback_days = max(1, int(cfg.get('lookback_days', 3)))
+        max_pages = max(1, int(cfg.get('max_pages_per_term', 3)))
+        min_gap = max(0.0, float(cfg.get('min_seconds_between_requests', 1.0)))
+        posted_after = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime('%Y-%m-%d')
+        headers = {'Authorization': f'Bearer {STARTUPJOBS_API_KEY}', 'Accept': 'application/json'}
+
+        succeeded = 0
+        stop = False
+        try:
+            for term in terms:
+                cursor = None
+                for _ in range(max_pages):
+                    params: dict[str, Any] = {'q': term, 'posted_after': posted_after, 'limit': 50}
+                    if cursor is not None:
+                        params['starting_after'] = cursor
+                    error_state: dict[str, Any] = {}
+                    data = await http_client.get_json(
+                        STARTUPJOBS_API_URL,
+                        params=params,
+                        headers=headers,
+                        max_retries_override=2,
+                        fail_fast_on_rate_limit=True,
+                        error_state=error_state,
+                    )
+                    self.metrics['startupjobs_requests'] += 1
+
+                    if not data:
+                        status = error_state.get('status')
+                        detail = error_state.get('body') or error_state.get('last_error') or 'no response'
+                        self.metrics['startupjobs_last_error'] = (
+                            f"HTTP {status}: {detail}" if status else str(detail)
+                        )
+                        # Bad key or rate limit: further requests this run would fail the same way.
+                        stop = bool(error_state.get('rate_limited')) or status in (401, 403)
+                        break
+
+                    succeeded += 1
+                    for notice in data.get('notices') or []:
+                        logger.info(f"{site_name}: API notice: {notice}")
+                    for item in data.get('data') or []:
+                        if isinstance(item, dict):
+                            self._handle_startup_job(item, site_name, jobs)
+
+                    cursor = data.get('next_cursor')
+                    if not data.get('has_more') or cursor is None:
+                        break
+                    await asyncio.sleep(min_gap)
+
+                if stop:
+                    logger.warning(f"{site_name}: Stopping early: {self.metrics['startupjobs_last_error']}")
+                    break
+                await asyncio.sleep(min_gap)
+        except Exception as e:
+            self.metrics['startupjobs_last_error'] = str(e)
+            logger.error(f"{site_name} error: {e}")
+
+        if succeeded:
+            health_tracker.record_success(site_name, len(jobs))
+        else:
+            health_tracker.record_failure(
+                site_name, self.metrics['startupjobs_last_error'] or 'no successful requests'
+            )
+        logger.info(
+            f"{site_name}: Found {len(jobs)} new jobs from {self.metrics['startupjobs_requests']} requests"
+        )
+        return jobs
+
+    def _handle_startup_job(self, item: dict, site_name: str, jobs: list[dict]):
+        """Turn one Startup Jobs API job into our job dict and pass it through _consider_job."""
+        title = ' '.join(str(item.get('title') or '').split())
+        url = normalize_job_url(str(item.get('url') or ''))
+        if not title or not url:
+            return
+        company = item.get('company') if isinstance(item.get('company'), dict) else {}
+        location = item.get('location') if isinstance(item.get('location'), dict) else {}
+        workplace = str(item.get('workplace_type') or '')
+        full_place = ', '.join(
+            str(p) for p in (location.get('city'), location.get('state'), location.get('country')) if p
+        )
+        short_place = ', '.join(str(p) for p in (location.get('city'), location.get('country')) if p)
+        workplace_label = {'remote': 'Remote', 'hybrid': 'Hybrid', 'on-site': 'On-site'}.get(workplace, '')
+
+        self._consider_job({
+            'title': title,
+            'company': str(company.get('name') or '').strip(),
+            'url': url,
+            'source': 'Startup Jobs',
+            # description_html must keep its attribution paragraph if displayed, so it isn't.
+            'description': '',
+            'location_text': f"{workplace} {full_place}",
+            'location_hint': ' · '.join(p for p in (workplace_label, short_place) if p),
+            'country_code': location.get('country_code') or '',
+            'location_is_structured': True,
+            'salary': str(item.get('salary') or ''),
+        }, site_name, jobs)
+
 # ============= TELEGRAM NOTIFICATION =============
 async def _deliver_telegram_message(session, url: str, payload: dict) -> bool:
     """Send a single Telegram message with retry/backoff. Returns True on success."""
@@ -819,14 +1239,21 @@ async def send_telegram_notification(jobs: list[dict]) -> bool:
             company = _escape_text(job.get('company', ''), 50, fallback='')
             source = _escape_text(job.get('source', ''), 60)
             hint = _escape_text(job.get('location_hint', ''), 60, fallback='')
+            salary = _escape_text(job.get('salary', ''), 80, fallback='')
             snippet = _escape_text(job.get('description', ''), 200, fallback='')
             url = html.escape(job.get('url', ''), quote=True)
 
-            job_text = f"<b>{i}. {title}</b>\n"
+            # The title links to the posting (required for Startup Jobs API attribution).
+            if url:
+                job_text = f"<b>{i}. <a href=\"{url}\">{title}</a></b>\n"
+            else:
+                job_text = f"<b>{i}. {title}</b>\n"
             if company:
                 job_text += f"🏢 {company}\n"
             if hint:
                 job_text += f"📍 {hint}\n"
+            if salary:
+                job_text += f"💰 {salary}\n"
             if snippet:
                 job_text += f"📝 {snippet}\n"
             job_text += f"🌐 {source}\n"
@@ -904,13 +1331,17 @@ def detect_run_issues(metrics: dict) -> list[str]:
     return issues
 
 
-def build_status_message(metrics: dict, new_job_count: int, issues: list[str]) -> str:
-    """Compose a heartbeat (healthy) or alert (issues present) status message."""
-    now = datetime.now().strftime('%Y-%m-%d %H:%M')
+def build_status_message(
+    metrics: dict, new_job_count: int, issues: list[str], recovered: bool = False
+) -> str:
+    """Compose an alert (issues present), recovery notice, or heartbeat status message."""
+    now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
     if issues:
         lines = ["⚠️ <b>Job Monitor — Issues Detected</b>", f"📅 {now}", ""]
         for issue in issues:
             lines.append(f"• {html.escape(issue, quote=False)}")
+    elif recovered:
+        lines = ["✅ <b>Job Monitor — Back to Normal</b>", f"📅 {now}", "", "Search is working again."]
     else:
         lines = ["✅ <b>Job Monitor — Heartbeat</b>", f"📅 {now}"]
 
@@ -920,22 +1351,92 @@ def build_status_message(metrics: dict, new_job_count: int, issues: list[str]) -
         f"🔎 Search queries: {metrics.get('google_queries_executed', 0)}"
         f"/{metrics.get('google_queries_available', 0)}"
     )
+    rejected_title = metrics.get('jobs_rejected_title', 0)
+    if rejected_title:
+        lines.append(f"🔤 Rejected by title filter: {rejected_title}")
     rejected = metrics.get('jobs_rejected_location', 0)
     if rejected:
         lines.append(f"📍 Rejected by location filter: {rejected}")
-    excluded = metrics.get('jobs_excluded_location', 0)
+    excluded = metrics.get('jobs_excluded_location', 0) + metrics.get('jobs_excluded_country', 0)
     if excluded:
         lines.append(f"🚫 Excluded (location): {excluded}")
+    duplicates = metrics.get('jobs_duplicate_across_sources', 0)
+    if duplicates:
+        lines.append(f"♻️ Same role from another source: {duplicates}")
     working = health_tracker.get_working_sites()
     if working:
         summary = ", ".join(f"{w['site']}({w['jobs_found']})" for w in working)
         lines.append(f"🌐 Sources: {html.escape(summary, quote=False)}")
     return "\n".join(lines)
 
+
+def issue_signature(issues: list[str]) -> str:
+    """Fingerprint of a run's problems. Digits are masked so a changing count
+    ("rate-limited ×2" vs "×3") doesn't count as a new problem."""
+    return ' | '.join(sorted(re.sub(r'\d+', '#', issue) for issue in issues))
+
+
+async def send_run_status(scraper: 'JobSiteScraper', new_jobs: list[dict], issues: list[str]):
+    """Send the failure alert, recovery notice or daily heartbeat for this run.
+
+    Uses scraper.state (saved with the seen jobs) so a lasting problem such as running out of
+    credits alerts once, then again only every `alert_repeat_hours` while it persists, plus one
+    "back to normal" message when it clears. The heartbeat goes out once per UTC day on the first
+    run at or after `heartbeat_hour_utc`, so a delayed or skipped scheduled run can't drop it.
+    """
+    state = scraper.state
+    now = datetime.now(timezone.utc)
+    today = now.strftime('%Y-%m-%d')
+    alert_on_failures = bool(NOTIFICATIONS_CONFIG.get('alert_on_failures', True))
+    alert_repeat_hours = float(NOTIFICATIONS_CONFIG.get('alert_repeat_hours', 24))
+    heartbeat_enabled = bool(NOTIFICATIONS_CONFIG.get('heartbeat_enabled', True))
+    heartbeat_hour = int(NOTIFICATIONS_CONFIG.get('heartbeat_hour_utc', 8))
+
+    last_signature = str(state.get('alert_signature') or '')
+    try:
+        last_alert_at = float(state.get('alert_sent_at') or 0)
+    except (TypeError, ValueError):
+        last_alert_at = 0.0
+
+    if new_jobs:
+        state['heartbeat_date'] = today  # the job alert itself shows the bot is alive today
+
+    if issues:
+        if not alert_on_failures:
+            return
+        signature = issue_signature(issues)
+        repeat_due = now.timestamp() - last_alert_at >= alert_repeat_hours * 3600
+        if signature == last_signature and not repeat_due:
+            logger.info("Same issues as the last alert; skipping the repeat Telegram alert")
+            return
+        if await send_telegram_status(build_status_message(scraper.metrics, len(new_jobs), issues)):
+            state['alert_signature'] = signature
+            state['alert_sent_at'] = now.timestamp()
+            state['heartbeat_date'] = today
+        else:
+            logger.warning("Failed to send failure alert")
+        return
+
+    if last_signature:
+        message = build_status_message(scraper.metrics, len(new_jobs), [], recovered=True)
+        if await send_telegram_status(message):
+            state.pop('alert_signature', None)
+            state.pop('alert_sent_at', None)
+            state['heartbeat_date'] = today
+        else:
+            logger.warning("Failed to send recovery notice")
+        return
+
+    if heartbeat_enabled and now.hour >= heartbeat_hour and state.get('heartbeat_date') != today:
+        if await send_telegram_status(build_status_message(scraper.metrics, len(new_jobs), [])):
+            state['heartbeat_date'] = today
+        else:
+            logger.warning("Failed to send heartbeat")
+
 # ============= CLI ARGUMENT PARSING =============
 def parse_args():
     parser = argparse.ArgumentParser(
-        description='Job Monitor Bot - searches Google via Serper.dev and sends Telegram notifications'
+        description='Job Monitor Bot - searches Google (Serper.dev) and Startup Jobs, sends Telegram notifications'
     )
     parser.add_argument(
         '--dry-run',
@@ -944,12 +1445,18 @@ def parse_args():
     )
     return parser.parse_args()
 
-def print_dry_run_report(jobs: list[dict]):
+def print_dry_run_report(jobs: list[dict], issues: list[str]):
     """Print detailed report for dry-run mode."""
     print("\n" + "=" * 60)
     print("DRY RUN REPORT")
     print("=" * 60)
-    
+
+    if issues:
+        print(f"\n⚠️  ISSUES ({len(issues)}):")
+        print("-" * 40)
+        for issue in issues:
+            print(f"  • {issue}")
+
     # Working sites
     working = health_tracker.get_working_sites()
     print(f"\n✅ WORKING SITES ({len(working)}):")
@@ -993,7 +1500,8 @@ def print_dry_run_report(jobs: list[dict]):
     print("=" * 60 + "\n")
 
 # ============= MAIN =============
-async def main(dry_run: bool = False):
+async def main(dry_run: bool = False) -> list[str]:
+    """Run one search pass. Returns the run's issues (empty when healthy)."""
     logger.info("=" * 50)
     logger.info("Job Monitor Bot Starting")
     if dry_run:
@@ -1002,57 +1510,55 @@ async def main(dry_run: bool = False):
     logger.info("=" * 50)
 
     scraper = JobSiteScraper()
+    issues: list[str] = []
 
     try:
         start_time = datetime.now()
+        # Serper first: when the same role also comes from Startup Jobs, the ATS link wins.
         new_jobs = await scraper.scrape_serper_search()
+        new_jobs += await scraper.scrape_startup_jobs()
         elapsed = (datetime.now() - start_time).total_seconds()
-        
+
         logger.info(f"Scraping completed in {elapsed:.2f} seconds")
         scraper.log_operational_metrics()
-        
+
+        issues = detect_run_issues(scraper.metrics)
+        if not SERPER_API_KEY:
+            issues.append("SERPER_API_KEY missing — Google search skipped")
+
         if dry_run:
-            print_dry_run_report(new_jobs)
+            print_dry_run_report(new_jobs, issues)
         else:
             if new_jobs:
                 logger.info(f"Found {len(new_jobs)} new matching jobs")
                 notification_sent = await send_telegram_notification(new_jobs)
                 if not notification_sent:
                     raise RuntimeError("Notification failed. Keeping jobs unseen for retry on next run.")
-                scraper.mark_jobs_as_seen([job.get('id', '') for job in new_jobs if job.get('id')])
+                scraper.mark_jobs_as_seen(new_jobs)
             else:
                 logger.info("No new matching jobs found")
 
             # Heartbeat / failure alert: separate from job notifications so silence
-            # means "no new jobs", not "the bot broke". Failures never block the run.
-            issues = detect_run_issues(scraper.metrics)
-            if not SERPER_API_KEY:
-                issues.append("SERPER_API_KEY missing — no jobs can be found")
-            alert_on_failures = bool(NOTIFICATIONS_CONFIG.get('alert_on_failures', True))
-            heartbeat_enabled = bool(NOTIFICATIONS_CONFIG.get('heartbeat_enabled', True))
-            heartbeat_hour = int(NOTIFICATIONS_CONFIG.get('heartbeat_hour_utc', 9))
-            should_alert = bool(issues) and alert_on_failures
-            should_heartbeat = (
-                heartbeat_enabled
-                and not should_alert
-                and not new_jobs
-                and datetime.now(timezone.utc).hour == heartbeat_hour
-            )
-            if should_alert or should_heartbeat:
-                status_text = build_status_message(scraper.metrics, len(new_jobs), issues)
-                if not await send_telegram_status(status_text):
-                    logger.warning("Failed to send status/heartbeat message")
+            # means "no new jobs", not "the bot broke".
+            await send_run_status(scraper, new_jobs, issues)
 
             scraper.save_seen_jobs()
-        
+
     except Exception as e:
         logger.error(f"Error in main: {e}")
         raise
     finally:
         await http_client.close()
-    
-    logger.info("Job Monitor Bot Finished")
+
+    if issues:
+        logger.error("Job Monitor Bot finished with issues: " + "; ".join(issues))
+    else:
+        logger.info("Job Monitor Bot Finished")
+    return issues
 
 if __name__ == "__main__":
     args = parse_args()
-    asyncio.run(main(dry_run=args.dry_run))
+    run_issues = asyncio.run(main(dry_run=args.dry_run))
+    # A non-zero exit marks the GitHub Actions run as failed, so a broken search shows up as a
+    # red run (and GitHub's failure email) instead of a green one.
+    sys.exit(1 if run_issues else 0)

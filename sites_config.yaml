@@ -1,5 +1,27 @@
-# Job Monitor runtime configuration: result filtering, notifications, and HTTP tuning.
-# (What the bot searches for is configured in google_search_sites.yaml — the Serper search.)
+# Job Monitor runtime configuration: the Startup Jobs source, result filtering,
+# notifications, and HTTP tuning.
+# (What the bot searches Google for is configured in google_search_sites.yaml — the Serper search.)
+
+# Startup Jobs (https://startup.jobs) — a second source, read through its free API.
+# Needs the STARTUPJOBS_API_KEY secret: create a free key at
+# https://startup.jobs/account/api_keys (it starts with sj_). Free tier: 20 requests/minute
+# and the last 14 days of listings. Jobs scraped from company boards reach the API ~24h after
+# they go live; jobs posted directly by employers appear immediately.
+startup_jobs:
+  enabled: true
+  # One API search per term; each matches job titles and company names. The title filter
+  # below then decides what is sent.
+  search_terms:
+    - "iOS"
+    - "React Native"
+    - "Mobile"
+    - "Swift"
+  # Ask for jobs published in the last N days. Keep this above 1 day + the schedule
+  # interval because of the ~24h delay; jobs already sent are skipped, so overlap is free.
+  lookback_days: 3
+  # 50 jobs per page. Requests per run = terms × pages actually needed (4–12 here).
+  max_pages_per_term: 3
+  min_seconds_between_requests: 1.0
 
 # Location filtering for final alert eligibility.
 # remote/onsite/hybrid filtering is DISABLED (mode "off") — every matching result is sent;
@@ -9,9 +31,15 @@
 location_filter:
   location_filter_mode: "off"
   accept_unspecified_location: true
-  # Always-on regional exclude (works regardless of the mode above): drop any result whose
-  # title or snippet mentions one of these as a WHOLE WORD. Add countries/cities to taste.
+  # Always-on exclude for Google results (works regardless of the mode above; Startup Jobs
+  # uses exclude_country_codes below instead): drop any result whose title or
+  # snippet contains one of these as whole words. Case and punctuation are ignored, so
+  # "remote us" matches "Remote (US)", "Remote - US" and "remote, US". Dots count as
+  # punctuation too, so "U.S." reads as "u s" — that's why both spellings are listed.
+  # Only the title and 2-line Google snippet are checked, not the full posting, so some
+  # restricted roles will still get through.
   exclude_location_terms:
+    # --- Roles located in India ---
     - "india"
     - "bengaluru"
     - "bangalore"
@@ -25,6 +53,75 @@ location_filter:
     - "noida"
     - "kolkata"
     - "ahmedabad"
+    # --- Remote roles restricted to the US / Canada / North America ---
+    # (UK, EU/Europe, EMEA, Africa and worldwide roles are deliberately NOT listed.)
+    - "us only"
+    - "u s only"
+    - "usa only"
+    - "united states only"
+    - "remote us"
+    - "remote u s"
+    - "remote usa"
+    - "usa remote"
+    - "remote united states"
+    - "united states remote"
+    - "us based candidates"
+    - "us based applicants"
+    - "must be based in the us"
+    - "must be based in the united states"
+    - "must be located in the us"
+    - "must be located in the united states"
+    - "must reside in the us"
+    - "must reside in the united states"
+    - "authorized to work in the us"
+    - "authorized to work in the united states"
+    - "us citizen"
+    - "us citizens"
+    - "us citizenship"
+    - "u s citizen"
+    - "u s citizens"
+    - "u s citizenship"
+    - "green card"
+    - "security clearance"
+    - "canada only"
+    - "remote canada"
+    - "canada remote"
+    - "must be based in canada"
+    - "must reside in canada"
+    - "us or canada"
+    - "us and canada"
+    - "us canada only"
+    - "north america only"
+    - "remote north america"
+    - "north america remote"
+    # --- Remote roles restricted to the Americas / LATAM ---
+    - "americas only"
+    - "remote americas"
+    - "latam only"
+    - "remote latam"
+    - "latam remote"
+    - "latin america only"
+    - "remote latin america"
+    # --- Remote roles restricted to APAC / Australia / NZ ---
+    - "apac only"
+    - "remote apac"
+    - "apac remote"
+    - "australia only"
+    - "remote australia"
+    - "australia remote"
+    - "must be based in australia"
+    - "anz only"
+    - "new zealand only"
+  # Drop jobs by country code (ISO 3166-1 alpha-2) for sources with a structured location —
+  # currently Startup Jobs. For those jobs this list ALONE decides location: the phrase list
+  # above only applies to Google results (which have no country). Jobs with no country
+  # (often worldwide remote) are kept. Americas, Europe, Africa, the Middle East, Japan and
+  # Korea are allowed.
+  exclude_country_codes:
+    # South Asia
+    [IN, PK, BD, LK, NP, BT, MV,
+    # Rest of APAC (Japan and Korea are allowed)
+     AU, NZ, SG, CN, HK, TW, PH, ID, MY, TH, VN, KH, MN]
   location_remote_terms:
     - "remote"
     - "work from home"
@@ -49,15 +146,31 @@ location_filter:
     - "willing to relocate"
     - "relocation assistance"
 
+# Title filter: only send results whose JOB TITLE contains one of these (whole words, case
+# and punctuation ignored, so "react native" also matches "React-Native"). This drops roles
+# that merely mention a keyword in the description, e.g. a backend job listing React Native
+# as a "nice to have". Remove every entry (title_must_include_any: []) to turn it off.
+title_filter:
+  title_must_include_any:
+    - "ios"
+    - "react native"
+    - "reactnative"
+    - "mobile"
+    - "swift"
+    - "swiftui"
+
 # Heartbeat / failure alerts so silence means "no new jobs", not "the bot broke".
 notifications:
   # Send a Telegram alert when the run has problems (search failures, rate-limit/quota,
-  # zero queries executed, or a missing SERPER_API_KEY).
+  # zero queries executed, or a missing SERPER_API_KEY). The same problem is only re-sent
+  # every alert_repeat_hours while it lasts, and you get one "back to normal" message when
+  # it clears. (The GitHub Actions run is also marked failed on every run with a problem.)
   alert_on_failures: true
-  # Send a daily "still alive" status summary even when there are 0 new jobs.
+  alert_repeat_hours: 24
+  # Send a daily "still alive" status summary on days with no other message.
   heartbeat_enabled: true
-  # Which run hour (UTC) sends the daily heartbeat. The workflow runs every 4h
-  # (00,04,08,12,16,20), so this must be one of those hours to fire on schedule.
+  # The heartbeat goes out on the first run at or after this hour (UTC) each day, so a
+  # delayed or skipped scheduled run doesn't lose it.
   heartbeat_hour_utc: 8
 
 # Global runtime tuning for HTTP behavior and seen-jobs retention.
@@ -70,6 +183,9 @@ request:
   per_domain_min_interval: 0.2
   seen_jobs_max: 5000
   seen_jobs_ttl_days: 90
+  # The same role at the same company found via another source/URL (e.g. on Greenhouse via
+  # Google and again on Startup Jobs) is skipped if it was sent within this many days.
+  seen_titles_ttl_days: 30
   telegram_max_retries: 3
   telegram_retry_base_delay: 1.0
   telegram_retry_max_delay: 10.0

@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local secrets
+.env
+
+# Dedup state lives in the GitHub Actions cache, not the repo
+seen_jobs.json
+
+.DS_Store

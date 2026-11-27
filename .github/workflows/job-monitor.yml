@@ -5,9 +5,10 @@ name: Job Monitor Bot
 
 on:
   schedule:
-    # Run every 4 hours at minute 0 (00:00, 04:00, 08:00, etc.)
-    # With combined-site Serper queries, this is also the worst-case alert latency.
-    - cron: "0 */4 * * *"
+    # Every 4 hours at minute 17 (00:17, 04:17, 08:17, ...). GitHub delays or drops scheduled
+    # runs most often at the top of the hour, when load peaks, so avoid minute 0.
+    # With combined-site Serper queries, the interval is also the worst-case alert latency.
+    - cron: "17 */4 * * *"
 
   workflow_dispatch: # Allows manual trigger from GitHub Actions tab
 
@@ -63,6 +64,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
+          STARTUPJOBS_API_KEY: ${{ secrets.STARTUPJOBS_API_KEY }}
         run: |
           python job_monitor.py
 
@@ -75,6 +77,7 @@ jobs:
 
 # ---------------------------------------------------------------------------
 # Alternative schedules (replace the cron above):
-#   every 2h: '0 */2 * * *'   every 6h: '0 */6 * * *'   daily 9am UTC: '0 9 * * *'
-# If you change the interval, update notifications.heartbeat_hour_utc in
-# sites_config.yaml to an hour the schedule actually runs.
+#   every 2h: '17 */2 * * *'   every 6h: '17 */6 * * *'   daily ~9am UTC: '17 9 * * *'
+# The daily heartbeat goes out on the first run at or after
+# notifications.heartbeat_hour_utc (sites_config.yaml), so any schedule works with it.
+# Search failures make the job exit non-zero, so the run shows as failed in Actions.

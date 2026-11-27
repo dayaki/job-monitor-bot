@@ -3,8 +3,10 @@
 # How it works:
 #   - Each entry under 'keywords' becomes ONE combined query across all 'sites' via
 #     (site:a OR site:b ...), e.g.:
-#       "React Native" remote (site:greenhouse.io OR site:lever.co OR ...) -onsite -hybrid
-#   - Requires the SERPER_API_KEY secret (get a free key at https://serper.dev).
+#       "React Native" (site:greenhouse.io OR site:lever.co OR ...)
+#     plus any query_negative_terms below (e.g. -onsite -hybrid).
+#   - Results are then filtered by sites_config.yaml (title filter, exclude list).
+#   - Requires the SERPER_API_KEY secret (get a key at https://serper.dev).
 
 settings:
   enabled: true
@@ -34,14 +36,16 @@ settings:
 
 # Keywords to search for. Each becomes one combined-site query. Use quotes for exact
 # phrases; ("A" OR "B") groups variants into a single query (one credit).
+# Avoid bare single words like Swift: it also matches SWIFT banking/payments roles.
 keywords:
   - '"React Native"'
-  - '("iOS Developer" OR "iOS Engineer" OR Swift)'
+  - '("iOS Developer" OR "iOS Engineer" OR "Swift Developer" OR "Swift Engineer")'
   - '("Mobile Developer" OR "Mobile Engineer")'
 
 # Job board sites. Serper folds these into one combined query per keyword:
-#   {keyword} remote (site:greenhouse.io OR site:lever.co OR ...) -onsite -hybrid
-# Keep this list and your search engine in sync if you add domains.
+#   {keyword} (site:greenhouse.io OR site:lever.co OR ...)
+# Google only reads about 32 words of a query, so keep this list short: past that limit
+# the sites at the end of the list are silently ignored.
 sites:
   # ===== ATS Platforms =====
   - domain: "greenhouse.io"
