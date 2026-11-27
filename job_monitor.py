@@ -109,6 +109,8 @@ GREENHOUSE_HOST_ALIASES = {
     'job-boards.eu.greenhouse.io': 'boards.eu.greenhouse.io',
 }
 
+WELLFOUND_JOB_PATH_RE = re.compile(r'^/(?:company/[^/]+/)?jobs/(\d+)(?:[-/].*)?$', re.IGNORECASE)
+
 # "Apply" sub-pages are the same posting as the job page itself.
 APPLY_PAGE_SUFFIXES = (
     ('lever.co', '/apply'),
@@ -141,6 +143,14 @@ def normalize_job_url(url: str) -> str:
             params = dict(query_pairs)
             if params.get('for') and params.get('token'):
                 path = f"/{params['for']}/jobs/{params['token']}"
+                query_pairs = []
+
+        # wellfound.com/company/acme/jobs/123-ios-engineer and wellfound.com/jobs/123-ios-engineer
+        # are the same posting -> wellfound.com/jobs/123
+        if _host_is(netloc, 'wellfound.com'):
+            wellfound = WELLFOUND_JOB_PATH_RE.match(path)
+            if wellfound:
+                path = f"/jobs/{wellfound.group(1)}"
                 query_pairs = []
 
         for domain, suffix in APPLY_PAGE_SUFFIXES:
@@ -209,6 +219,17 @@ TITLE_SEPARATOR_RE = re.compile(r'\s+(?:-|–|—|\||@|·)\s+')
 GREENHOUSE_TITLE_RE = re.compile(r'^job application for\s+(.+)\s+at\s+(.+)$', re.IGNORECASE)
 
 
+def split_location_suffix(raw_title: str) -> tuple[str, str]:
+    """Split a trailing " • Location" (Wellfound's "Role at Company • City" format) off a title.
+    Returns (title, location); location is '' when there is none."""
+    title = ' '.join((raw_title or '').split())
+    if ' • ' in title:
+        head, tail = title.rsplit(' • ', 1)
+        if head.strip():
+            return head.strip(), tail.strip()
+    return title, ''
+
+
 def split_title_and_company(raw_title: str, url: str) -> tuple[str, str]:
     """Split a search-result title into (role, company).
 
@@ -218,6 +239,12 @@ def split_title_and_company(raw_title: str, url: str) -> tuple[str, str]:
     """
     title = ' '.join((raw_title or '').split())
     slug = company_slug_from_url(url)
+
+    # Wellfound: "Role at Company" (after split_location_suffix removed " • City").
+    if _host_is(urlsplit(url).netloc.lower(), 'wellfound.com') and ' at ' in title:
+        role, company = title.rsplit(' at ', 1)
+        if role.strip() and company.strip():
+            return role.strip(), company.strip()
 
     greenhouse = GREENHOUSE_TITLE_RE.match(title)
     if greenhouse:
@@ -783,8 +810,10 @@ class JobSiteScraper:
 
     def location_hint(self, job: dict) -> str:
         """Short location label for the Telegram message, independent of the filter mode
-        (which may be off). Best-effort from the title+snippet — open the link to confirm."""
-        searchable = f"{job.get('title', '')} {job.get('description', '')}".lower()
+        (which may be off). Best-effort from the title+snippet (+ any "• City" suffix that was
+        split off the title) — open the link to confirm."""
+        searchable = self._job_text(job).lower()
+        place = str(job.get('location_text') or '').strip()
         has_remote = self._contains_any_term(searchable, self.location_remote_terms)
         has_hybrid = self._contains_any_term(searchable, self.location_hybrid_terms)
         has_onsite = self._contains_any_term(searchable, self.location_onsite_terms)
@@ -796,8 +825,11 @@ class JobSiteScraper:
         elif has_onsite:
             label = "Onsite"
         else:
-            label = "Location unclear"
-        if has_exception and label != "Remote":
+            label = ""
+        if place and place.lower() != label.lower():
+            label = f"{label} · {place}" if label else place
+        label = label or "Location unclear"
+        if has_exception and not label.startswith("Remote"):
             label += " · visa/relocation"
         return label
 
@@ -833,7 +865,8 @@ class JobSiteScraper:
         job_url = normalize_job_url(raw_link or '')
         if not (raw_title or '').strip() or not job_url:
             return
-        title, company = split_title_and_company(raw_title, job_url)
+        title, location = split_location_suffix(raw_title)
+        title, company = split_title_and_company(title, job_url)
         if not title:
             return
 
@@ -843,6 +876,8 @@ class JobSiteScraper:
             'url': job_url,
             'source': source_label,
             'description': snippet or '',
+            # Kept for the exclude phrases (e.g. "Siliguri") once it's split off the title.
+            'location_text': location,
         }, site_name, jobs)
 
     def _consider_job(self, job: dict, site_name: str, jobs: list[dict]):
@@ -904,7 +939,7 @@ class JobSiteScraper:
             job['location_hint'] = self.location_hint(job)
         logger.info(
             f"{site_name}: Accepted: {title[:100]} @ {job.get('company', '')[:40]} "
-            f"[{job['location_hint']}]"
+            f"[{job['location_hint']}] {job['url']}"
         )
         jobs.append(job)
         self.queue_job_id(job_id)
