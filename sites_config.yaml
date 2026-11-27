@@ -1,6 +1,34 @@
-# Job Monitor runtime configuration: the Startup Jobs source, result filtering,
-# notifications, and HTTP tuning.
+# Job Monitor runtime configuration: the company job-board and Startup Jobs sources, result
+# filtering, notifications, and HTTP tuning.
 # (What the bot searches Google for is configured in google_search_sites.yaml — the Serper search.)
+
+# Company job boards, checked directly on every run through their free public APIs
+# (no keys): Greenhouse, Lever, Ashby and Recruitee. The watchlist of companies builds itself:
+# every Google result on one of those boards adds its company, and a wide "discovery" search
+# runs every discovery_every_days. Jobs from these boards follow the same region rules as
+# Google results (exclude_location_terms on title + location), plus exclude_country_codes
+# where the board gives a country (Lever, Recruitee).
+job_boards:
+  enabled: true
+  # Only alert on jobs first posted within this many days. This stops a newly watched
+  # company's long-open roles arriving as "new"; anything posted since you last heard is
+  # well inside the window.
+  max_job_age_days: 7
+  # Stop watching a company after this many failed checks in a row (e.g. its board moved).
+  remove_after_failures: 5
+  # Upper bound on the watchlist; the companies with no matching job for longest go first.
+  max_companies: 400
+  # Wide Google search that only grows the watchlist (never alerts): past month, up to 100
+  # results per keyword, over the pollable boards. 3 keywords × 2 credits = 6 credits a run.
+  discovery_every_days: 7
+  discovery_time_filter: "qdr:m"
+  discovery_results_per_query: 100
+  # Companies to always watch, as "<board>:<company>" from the board URL, e.g.
+  #   "greenhouse:stripe"   (boards.greenhouse.io/stripe)
+  #   "lever:palantir"      (jobs.lever.co/palantir; jobs.eu.lever.co → "lever-eu:<name>")
+  #   "ashby:ramp"          (jobs.ashbyhq.com/ramp)
+  #   "recruitee:bunq"      (bunq.recruitee.com)
+  companies: []
 
 # Startup Jobs (https://startup.jobs) — a second source, read through its free API.
 # Needs the STARTUPJOBS_API_KEY secret: create a free key at

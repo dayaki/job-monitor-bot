@@ -74,6 +74,7 @@ REQUEST_CONFIG = CONFIG.get('request', {})
 LOCATION_FILTER_CONFIG = CONFIG.get('location_filter', {})
 TITLE_FILTER_CONFIG = CONFIG.get('title_filter', {}) or {}
 STARTUPJOBS_CONFIG = CONFIG.get('startup_jobs', {}) or {}
+JOB_BOARDS_CONFIG = CONFIG.get('job_boards', {}) or {}
 NOTIFICATIONS_CONFIG = CONFIG.get('notifications', {})
 TIMEOUT = REQUEST_CONFIG.get('timeout', 15)
 MAX_RETRIES = REQUEST_CONFIG.get('max_retries', 3)
@@ -186,10 +187,23 @@ def company_slug_from_url(url: str) -> str:
         return segments[0] if segments and segments[0].lower() != 'embed' else ''
     if _host_is(host, 'wellfound.com') and len(segments) >= 2 and segments[0] == 'company':
         return segments[1]
-    if _host_is(host, 'recruitee.com') or _host_is(host, 'applytojob.com'):
-        subdomain = host.split('.')[0]
-        return '' if subdomain in {'www', 'app', 'jobs', 'careers'} else subdomain
+    if host == 'jobs.smartrecruiters.com' or host == 'ats.rippling.com':
+        return segments[0] if segments else ''
+    if _host_is(host, 'join.com') and len(segments) >= 2 and segments[0] == 'companies':
+        return segments[1]
+    for domain in SUBDOMAIN_BOARD_DOMAINS:
+        if _host_is(host, domain) and host != domain:
+            subdomain = host[: -len(domain) - 1].split('.')[0]
+            return '' if subdomain in {'www', 'app', 'jobs', 'careers', 'api'} else subdomain
     return ''
+
+
+# Boards where the company is the first label of the hostname (acme.teamtailor.com,
+# acme.jobs.personio.de, acme.wd5.myworkdayjobs.com, ...).
+SUBDOMAIN_BOARD_DOMAINS = (
+    'recruitee.com', 'applytojob.com', 'teamtailor.com', 'jobs.personio.de', 'jobs.personio.com',
+    'homerun.co', 'bamboohr.com', 'breezy.hr', 'myworkdayjobs.com',
+)
 
 
 def _squash(text: str) -> str:
@@ -214,6 +228,8 @@ def _looks_like_company(part: str, slug_key: str) -> bool:
 # Google sometimes appends the board's own name to a result title ("… - Lever").
 BOARD_NAME_KEYS = {
     'greenhouse', 'lever', 'ashby', 'workable', 'wellfound', 'recruitee', 'jazzhr', 'applytojob',
+    'personio', 'teamtailor', 'join', 'homerun', 'smartrecruiters', 'workday', 'bamboohr',
+    'breezy', 'breezyhr', 'rippling',
 }
 TITLE_SEPARATOR_RE = re.compile(r'\s+(?:-|–|—|\||@|·)\s+')
 GREENHOUSE_TITLE_RE = re.compile(r'^job application for\s+(.+)\s+at\s+(.+)$', re.IGNORECASE)
@@ -338,6 +354,249 @@ def coerce_string_list(value: Any, default: list[str]) -> list[str]:
         values = [str(item).strip().lower() for item in value if str(item).strip()]
         return values if values else default
     return default
+
+# ============= GOOGLE QUERY LIMITS =============
+# Google only reads about 32 words of a query (operators like OR and site: count too).
+GOOGLE_MAX_QUERY_WORDS = 32
+
+
+def count_query_words(query: str) -> int:
+    return len(re.sub(r'[()"]', ' ', query or '').split())
+
+
+# ============= JOB BOARD HELPERS (direct polling) =============
+# Google `sites` domains whose companies the bot can also poll directly.
+POLLABLE_SITE_DOMAINS = {'greenhouse.io', 'lever.co', 'ashbyhq.com', 'recruitee.com'}
+BOARD_KINDS = {'greenhouse', 'lever', 'lever-eu', 'ashby', 'recruitee'}
+BOARD_LABELS = {
+    'greenhouse': 'Greenhouse', 'lever': 'Lever', 'lever-eu': 'Lever', 'ashby': 'Ashby',
+    'recruitee': 'Recruitee',
+}
+_BOARD_SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$')
+
+
+def normalize_board_key(key: Any) -> str:
+    """Validate a watchlist key like "greenhouse:stripe"; returns '' if it isn't one."""
+    kind, _, slug = str(key or '').strip().partition(':')
+    kind = kind.lower()
+    if kind not in BOARD_KINDS or not _BOARD_SLUG_RE.match(slug):
+        return ''
+    if kind in ('greenhouse', 'recruitee'):
+        slug = slug.lower()
+    return f"{kind}:{slug}"
+
+
+def board_key_from_url(url: str) -> str:
+    """Watchlist key for a job-board URL ("lever:acme"), or '' for unsupported boards."""
+    try:
+        parts = urlsplit(url or '')
+    except Exception:
+        return ''
+    host = parts.netloc.lower()
+    segments = [s for s in parts.path.split('/') if s]
+    if _host_is(host, 'greenhouse.io'):
+        if segments and segments[0].lower() == 'embed':
+            board = dict(parse_qsl(parts.query)).get('for', '')
+            return normalize_board_key(f"greenhouse:{board}") if board else ''
+        return normalize_board_key(f"greenhouse:{segments[0]}") if segments else ''
+    if _host_is(host, 'lever.co') and host.startswith('jobs.') and segments:
+        kind = 'lever-eu' if host == 'jobs.eu.lever.co' else 'lever'
+        return normalize_board_key(f"{kind}:{segments[0]}")
+    if host == 'jobs.ashbyhq.com' and segments:
+        return normalize_board_key(f"ashby:{segments[0]}")
+    if _host_is(host, 'recruitee.com') and host.count('.') == 2:
+        subdomain = host.split('.')[0]
+        if subdomain not in {'www', 'app', 'jobs', 'careers', 'api', 'blog', 'support'}:
+            return normalize_board_key(f"recruitee:{subdomain}")
+    return ''
+
+
+def parse_posted_at(value: Any) -> Optional[float]:
+    """Epoch seconds from the date formats the boards use: ISO 8601 (with offset or Z),
+    "2026-11-24 10:10:44 UTC" (Recruitee) or epoch milliseconds (Lever). None if unknown."""
+    if value is None or value == '':
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number / 1000 if number > 1e11 else number
+    text = str(value).strip()
+    if text.endswith(' UTC'):
+        text = text[:-4].replace(' ', 'T') + '+00:00'
+    text = text.replace('Z', '+00:00')
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _workplace_label(value: Any) -> str:
+    key = re.sub(r'[^a-z]', '', str(value or '').lower())
+    return {'remote': 'Remote', 'hybrid': 'Hybrid', 'onsite': 'On-site'}.get(key, '')
+
+
+def _location_hint(workplace: str, place: str) -> str:
+    place = (place or '').strip()
+    if workplace and place and workplace.lower() not in place.lower():
+        return f"{workplace} · {place}"
+    return place or workplace
+
+
+def _format_salary(minimum: Any, maximum: Any, currency: Any, period: Any) -> str:
+    def fmt(number: Any) -> str:
+        try:
+            return f"{int(float(number)):,}"
+        except (TypeError, ValueError):
+            return ''
+    low, high = fmt(minimum), fmt(maximum)
+    if not low and not high:
+        return ''
+    amount = f"{low} – {high}" if low and high and low != high else (low or high)
+    text = f"{currency} {amount}" if currency else amount
+    return f"{text} per {period}" if period else text
+
+
+def _greenhouse_postings(slug: str, data: Any) -> list[dict]:
+    postings = []
+    for job in (data or {}).get('jobs') or []:
+        if not isinstance(job, dict) or not job.get('id'):
+            continue
+        place = str((job.get('location') or {}).get('name') or '')
+        canonical = f"https://boards.greenhouse.io/{slug}/jobs/{job['id']}"
+        postings.append({
+            'title': ' '.join(str(job.get('title') or '').split()),
+            # absolute_url is often the company's own careers page; the canonical board URL
+            # is what Google results normalize to, so dedup uses that.
+            'url': str(job.get('absolute_url') or canonical),
+            'dedup_url': canonical,
+            'company': str(job.get('company_name') or _prettify_slug(slug)),
+            'posted_at': parse_posted_at(job.get('first_published') or job.get('updated_at')),
+            'location_text': place,
+            'location_hint': place,
+        })
+    return postings
+
+
+def _lever_postings(slug: str, data: Any) -> list[dict]:
+    postings = []
+    for job in data if isinstance(data, list) else []:
+        if not isinstance(job, dict) or not job.get('hostedUrl'):
+            continue
+        categories = job.get('categories') or {}
+        place = str(categories.get('location') or '')
+        workplace = _workplace_label(job.get('workplaceType'))
+        salary = job.get('salaryRange') or {}
+        postings.append({
+            'title': ' '.join(str(job.get('text') or '').split()),
+            'url': str(job['hostedUrl']),
+            'company': _prettify_slug(slug),
+            'posted_at': parse_posted_at(job.get('createdAt')),
+            'location_text': f"{workplace} {place}",
+            'location_hint': _location_hint(workplace, place),
+            'country_code': str(job.get('country') or ''),
+            'salary': _format_salary(salary.get('min'), salary.get('max'), salary.get('currency'),
+                                     _lever_interval(salary.get('interval'))) if isinstance(salary, dict) else '',
+        })
+    return postings
+
+
+def _lever_interval(value: Any) -> str:
+    """Lever intervals look like "per-year-salary" / "per-hour-wage" -> "year" / "hour"."""
+    match = re.search(r'(year|month|week|day|hour)', str(value or ''))
+    return match.group(1) if match else ''
+
+
+def _ashby_postings(slug: str, data: Any) -> list[dict]:
+    postings = []
+    for job in (data or {}).get('jobs') or []:
+        if not isinstance(job, dict) or not job.get('jobUrl') or job.get('isListed') is False:
+            continue
+        place = str(job.get('location') or '')
+        workplace = _workplace_label(job.get('workplaceType')) or ('Remote' if job.get('isRemote') else '')
+        compensation = job.get('compensation') or {}
+        postings.append({
+            'title': ' '.join(str(job.get('title') or '').split()),
+            'url': str(job['jobUrl']),
+            'company': _prettify_slug(slug),
+            'posted_at': parse_posted_at(job.get('publishedAt')),
+            'location_text': f"{workplace} {place}",
+            'location_hint': _location_hint(workplace, place),
+            'salary': str(compensation.get('compensationTierSummary') or '') if isinstance(compensation, dict) else '',
+        })
+    return postings
+
+
+def _recruitee_postings(slug: str, data: Any) -> list[dict]:
+    postings = []
+    for offer in (data or {}).get('offers') or []:
+        if not isinstance(offer, dict) or not offer.get('careers_url'):
+            continue
+        if offer.get('status') and offer.get('status') != 'published':
+            continue
+        place = ', '.join(str(p) for p in (offer.get('city'), offer.get('country')) if p)
+        workplace = (
+            'Remote' if offer.get('remote') else
+            'Hybrid' if offer.get('hybrid') else
+            'On-site' if offer.get('on_site') else ''
+        )
+        salary = offer.get('salary') or {}
+        # careers_url may be a custom domain; Google results use <company>.recruitee.com/o/<slug>.
+        path = urlsplit(str(offer['careers_url'])).path
+        postings.append({
+            'title': ' '.join(str(offer.get('title') or '').split()),
+            'url': str(offer['careers_url']),
+            'dedup_url': f"https://{slug}.recruitee.com{path}",
+            'company': str(offer.get('company_name') or _prettify_slug(slug)),
+            'posted_at': parse_posted_at(offer.get('published_at') or offer.get('created_at')),
+            'location_text': f"{workplace} {offer.get('location') or place}",
+            'location_hint': _location_hint(workplace, place),
+            'country_code': str(offer.get('country_code') or ''),
+            'salary': _format_salary(salary.get('min'), salary.get('max'), salary.get('currency'),
+                                     salary.get('period')) if isinstance(salary, dict) else '',
+        })
+    return postings
+
+
+async def fetch_board_postings(key: str) -> tuple[Optional[list[dict]], str]:
+    """Fetch and normalize one watched company's open jobs. Returns (postings, '') on
+    success or (None, error) on failure."""
+    kind, _, slug = key.partition(':')
+    if kind == 'greenhouse':
+        url, params, parse = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", None, _greenhouse_postings
+    elif kind in ('lever', 'lever-eu'):
+        host = 'api.eu.lever.co' if kind == 'lever-eu' else 'api.lever.co'
+        url, params, parse = f"https://{host}/v0/postings/{slug}", {'mode': 'json'}, _lever_postings
+    elif kind == 'ashby':
+        url, params, parse = (
+            f"https://api.ashbyhq.com/posting-api/job-board/{slug}",
+            {'includeCompensation': 'true'},
+            _ashby_postings,
+        )
+    elif kind == 'recruitee':
+        url, params, parse = f"https://{slug}.recruitee.com/api/offers/", None, _recruitee_postings
+    else:
+        return None, 'unsupported board'
+
+    error_state: dict[str, Any] = {}
+    data = await http_client.get_json(
+        url, params=params, max_retries_override=2, fail_fast_on_rate_limit=True,
+        error_state=error_state,
+    )
+    if data is None:
+        status = error_state.get('status')
+        return None, (f"HTTP {status}" if status and status != 200 else str(error_state.get('last_error') or 'no data'))
+    try:
+        postings = parse(slug, data)
+    except Exception as e:  # unexpected shape: treat as a failed check, not a crash
+        return None, f"unexpected response: {e}"
+    source = BOARD_LABELS.get(kind, kind)
+    for posting in postings:
+        posting['source'] = f"{source} board"
+        posting['description'] = ''
+    return postings, ''
+
 
 # ============= SCRAPER HEALTH TRACKING =============
 class ScraperHealth:
@@ -568,6 +827,8 @@ class JobSiteScraper:
         self.state: dict[str, Any] = {}
         # Company+title keys of sent jobs, for dedup across sources (see title_company_key).
         self.seen_titles: dict[str, float] = {}
+        # Companies whose job boards are polled directly: {"lever:acme": {"added": ts, ...}}.
+        self.watchlist: dict[str, dict] = {}
         self.seen_jobs = self.load_seen_jobs()
         # URL ids and company+title keys already handled in this run.
         self.pending_job_ids: set[str] = set()
@@ -659,6 +920,17 @@ class JobSiteScraper:
             'jobs_accepted_exception': 0,
             'startupjobs_requests': 0,
             'startupjobs_terms_cut_off': 0,
+            'google_skipped_schedule': False,
+            'google_queries_saturated': 0,
+            'google_extra_pages': 0,
+            'boards_watchlist': 0,
+            'boards_polled': 0,
+            'boards_failed': 0,
+            'boards_removed': 0,
+            'boards_discovered': 0,
+            'boards_discovery_queries': 0,
+            'boards_jobs_scanned': 0,
+            'boards_jobs_too_old': 0,
             'startupjobs_last_error': '',
         }
 
@@ -689,6 +961,12 @@ class JobSiteScraper:
                     state = payload.get('state')
                     self.state = state if isinstance(state, dict) else {}
                     self.seen_titles = self._parse_seen_dict(payload.get('seen_titles'), now)
+                    watchlist = payload.get('watchlist')
+                    if isinstance(watchlist, dict):
+                        self.watchlist = {
+                            key: entry for key, entry in watchlist.items()
+                            if normalize_board_key(key) == key and isinstance(entry, dict)
+                        }
                     payload = payload['seen']
                 return self._parse_seen_dict(payload, now)
             return {}
@@ -704,6 +982,7 @@ class JobSiteScraper:
                     'version': 2,
                     'seen': self.seen_jobs,
                     'seen_titles': self.seen_titles,
+                    'watchlist': self.watchlist,
                     'state': self.state,
                 }, f)
             logger.info(f"Saved {len(self.seen_jobs)} seen jobs")
@@ -849,6 +1128,17 @@ class JobSiteScraper:
             f"  jobs_accepted_exception={self.metrics['jobs_accepted_exception']}\n"
             f"  startupjobs_requests={self.metrics['startupjobs_requests']}\n"
             f"  startupjobs_terms_cut_off={self.metrics['startupjobs_terms_cut_off']}\n"
+            f"  google_skipped_schedule={self.metrics['google_skipped_schedule']}\n"
+            f"  google_extra_pages={self.metrics['google_extra_pages']}\n"
+            f"  google_queries_saturated={self.metrics['google_queries_saturated']}\n"
+            f"  boards_watchlist={self.metrics['boards_watchlist']}\n"
+            f"  boards_polled={self.metrics['boards_polled']}\n"
+            f"  boards_failed={self.metrics['boards_failed']}\n"
+            f"  boards_removed={self.metrics['boards_removed']}\n"
+            f"  boards_discovered={self.metrics['boards_discovered']}\n"
+            f"  boards_discovery_queries={self.metrics['boards_discovery_queries']}\n"
+            f"  boards_jobs_scanned={self.metrics['boards_jobs_scanned']}\n"
+            f"  boards_jobs_too_old={self.metrics['boards_jobs_too_old']}\n"
             f"  startupjobs_last_error={self.metrics['startupjobs_last_error'] or 'none'}"
         )
 
@@ -885,7 +1175,8 @@ class JobSiteScraper:
         dedup and the location filter to one job; append it to `jobs` if it passes. Mutates
         `jobs` and metrics in place."""
         title = job['title']
-        job_id = self.generate_job_id(job['url'])
+        # Polled board jobs can link to a company careers page; dedup on the board URL.
+        job_id = self.generate_job_id(job.get('dedup_url') or job['url'])
 
         if not self.is_new_job(job_id):
             return
@@ -947,11 +1238,64 @@ class JobSiteScraper:
             self.queue_job_id(title_key)
 
     # ============= SERPER.DEV (GOOGLE RESULTS VIA SINGLE API KEY) =============
+    @staticmethod
+    def _build_serper_queries(
+        keywords: list[str],
+        sites: list[dict],
+        negative_terms: list[str],
+        only_domains: Optional[set[str]] = None,
+    ) -> list[str]:
+        """One combined (site:a OR site:b …) query per keyword per site group. Sites carry an
+        optional `group` (default 1); groups keep each query under Google's ~32-word limit."""
+        by_group: dict[int, list[str]] = {}
+        for site in sites:
+            domain = str(site.get('domain') or '').strip()
+            if not domain or (only_domains is not None and domain not in only_domains):
+                continue
+            try:
+                group = int(site.get('group', 1))
+            except (TypeError, ValueError):
+                group = 1
+            by_group.setdefault(group, []).append(domain)
+        negative_clause = " ".join(
+            f"-{term.lstrip('-').strip()}"
+            for term in negative_terms
+            if term and term.lstrip('-').strip()
+        )
+        queries = []
+        for keyword in keywords:
+            for group in sorted(by_group):
+                site_clause = "(" + " OR ".join(f"site:{d}" for d in by_group[group]) + ")"
+                query = " ".join(p for p in (keyword, site_clause, negative_clause) if p)
+                words = count_query_words(query)
+                if words > GOOGLE_MAX_QUERY_WORDS:
+                    logger.warning(
+                        f"SerperSearch: query for {keyword} / site group {group} is {words} words; "
+                        f"Google ignores words past ~{GOOGLE_MAX_QUERY_WORDS}, so the last sites in "
+                        "that group may be dropped. Move some sites to another group."
+                    )
+                queries.append(query)
+        return queries
+
+    @staticmethod
+    async def _serper_request(payload: dict[str, Any], settings: dict, error_state: dict) -> Optional[dict]:
+        return await http_client.post_json(
+            "https://google.serper.dev/search",
+            payload=payload,
+            headers={'X-API-KEY': SERPER_API_KEY},
+            max_retries_override=max(1, int(settings.get('serper_max_retries_per_query', 2))),
+            fail_fast_on_rate_limit=bool(settings.get('serper_stop_on_rate_limit', True)),
+            error_state=error_state,
+        )
+
     async def scrape_serper_search(self) -> list[dict]:
         """Search for jobs via Serper.dev (real Google results, one API key).
 
-        Sends one combined (site:a OR site:b …) query per keyword (per country, if any are
-        configured) and runs every result through _handle_search_item.
+        Sends one combined (site:a OR site:b …) query per keyword and site group (per country,
+        if any are configured), fetches a further page only when a page comes back full, and
+        runs every result through _handle_search_item. Every result on a board the bot can
+        poll directly also adds that company to the board watchlist. Runs at most every
+        `serper_min_hours_between_runs` hours; the board polling covers the runs in between.
         """
         jobs = []
         site_name = "SerperSearch"
@@ -961,24 +1305,33 @@ class JobSiteScraper:
             return jobs
 
         search_config = load_google_search_config()
-        settings = search_config.get('settings', {})
+        settings = search_config.get('settings', {}) or {}
 
         if not settings.get('enabled', False):
             logger.debug(f"{site_name}: Disabled in config")
             return jobs
 
+        min_hours = max(0.0, float(settings.get('serper_min_hours_between_runs', 0) or 0))
+        hours_since = (time.time() - float(self.state.get('serper_last_run') or 0)) / 3600
+        if min_hours and hours_since < min_hours:
+            self.metrics['google_skipped_schedule'] = True
+            logger.info(
+                f"{site_name}: Skipped this run (last search {hours_since:.1f}h ago; "
+                f"runs every {min_hours:g}h)"
+            )
+            return jobs
+
         keywords = search_config.get('keywords', [])
         sites = search_config.get('sites', [])
-        max_results = settings.get('max_results_per_query', 10)
+        max_results = int(settings.get('max_results_per_query', 10))
+        max_pages = max(1, int(settings.get('max_pages_per_query', 1)))
         min_seconds_between_queries = max(0.0, float(settings.get('min_seconds_between_queries', 1.0)))
         max_consecutive_failures = max(1, int(settings.get('max_consecutive_failures', 3)))
-        serper_max_retries_per_query = max(1, int(settings.get('serper_max_retries_per_query', 2)))
         serper_stop_on_rate_limit = bool(settings.get('serper_stop_on_rate_limit', True))
         # Serper time filter: qdr:h/d/w/m/y (hour/day/week/month/year). Empty = no filter.
         serper_time_filter = str(settings.get('serper_time_filter', 'qdr:d')).strip()
-        # Country bias(es) for Google ranking (gl). One request is sent per (keyword, country),
-        # so total searches = keywords × countries. Accepts a list or comma-separated string,
-        # and the legacy single 'serper_country'. Empty => one unbiased search.
+        # Country bias(es) for Google ranking (gl). One request is sent per (query, country).
+        # Accepts a list or comma-separated string, and the legacy single 'serper_country'.
         raw_countries = settings.get('serper_countries', settings.get('serper_country', ''))
         if isinstance(raw_countries, str):
             countries = [c.strip().lower() for c in raw_countries.split(',') if c.strip()]
@@ -988,10 +1341,7 @@ class JobSiteScraper:
             countries = []
         if not countries:
             countries = ['']  # single unbiased query
-        negative_terms = coerce_string_list(
-            settings.get('query_negative_terms'),
-            []
-        )
+        negative_terms = coerce_string_list(settings.get('query_negative_terms'), [])
         jitter_max_seconds = max(0.0, min(float(settings.get('query_jitter_max_seconds', 0.4)), 2.0))
 
         if not keywords or not sites:
@@ -1003,100 +1353,254 @@ class JobSiteScraper:
             s['domain']: s.get('name', s['domain'])
             for s in sites if s.get('domain')
         }
-        domains = list(domain_to_name.keys())
+
+        def next_query_delay() -> float:
+            return min_seconds_between_queries + random.uniform(0.0, jitter_max_seconds)
 
         try:
-            # One combined query per keyword across ALL boards via (site:a OR site:b ...),
-            # so every run covers every board+keyword — no rotation, latency = cron interval.
-            site_clause = "(" + " OR ".join(f"site:{d}" for d in domains) + ")"
-            negative_clause = " ".join(
-                f"-{term.lstrip('-').strip()}"
-                for term in negative_terms
-                if term and term.lstrip('-').strip()
-            )
-            # One query per keyword (no location terms baked in — every matching role is
-            # returned regardless of remote/onsite/hybrid; set query_negative_terms to
-            # re-exclude). Fan out across countries: one request per (keyword, country).
-            query_specs: list[tuple[str, str]] = []
-            for keyword in keywords:
-                query_parts = [keyword, site_clause]
-                if negative_clause:
-                    query_parts.append(negative_clause)
-                query = " ".join(query_parts)
-                for gl in countries:
-                    query_specs.append((query, gl))
+            queries = self._build_serper_queries(keywords, sites, negative_terms)
+            query_specs = [(query, gl) for query in queries for gl in countries]
             self.metrics['google_queries_available'] = len(query_specs)
 
-            total_queries = 0
+            requests_made = 0
+            succeeded = 0
             consecutive_failures = 0
-
-            def next_query_delay() -> float:
-                return min_seconds_between_queries + random.uniform(0.0, jitter_max_seconds)
+            stop = False
 
             for query, gl in query_specs:
-                payload: dict[str, Any] = {'q': query, 'num': max_results}
-                if serper_time_filter:
-                    payload['tbs'] = serper_time_filter
-                if gl:
-                    payload['gl'] = gl
+                for page in range(1, max_pages + 1):
+                    payload: dict[str, Any] = {'q': query, 'num': max_results}
+                    if page > 1:
+                        payload['page'] = page
+                    if serper_time_filter:
+                        payload['tbs'] = serper_time_filter
+                    if gl:
+                        payload['gl'] = gl
 
-                error_state: dict[str, Any] = {}
-                data = await http_client.post_json(
-                    "https://google.serper.dev/search",
-                    payload=payload,
-                    headers={'X-API-KEY': SERPER_API_KEY},
-                    max_retries_override=serper_max_retries_per_query,
-                    fail_fast_on_rate_limit=serper_stop_on_rate_limit,
-                    error_state=error_state,
-                )
-                total_queries += 1
-                self.metrics['google_queries_executed'] = total_queries
+                    error_state: dict[str, Any] = {}
+                    data = await self._serper_request(payload, settings, error_state)
+                    requests_made += 1
+                    self.metrics['google_queries_executed'] = requests_made
 
-                if error_state.get('rate_limited'):
-                    self.metrics['google_rate_limited'] += 1
-                    if serper_stop_on_rate_limit:
-                        self.metrics['google_stopped_early_reason'] = 'rate_limited'
-                        logger.warning(f"{site_name}: Stopping early due to Serper rate-limit response")
+                    if error_state.get('rate_limited'):
+                        self.metrics['google_rate_limited'] += 1
+                        if serper_stop_on_rate_limit:
+                            self.metrics['google_stopped_early_reason'] = 'rate_limited'
+                            logger.warning(f"{site_name}: Stopping early due to Serper rate-limit response")
+                            stop = True
+                            break
+
+                    if not data:
+                        status = error_state.get('status')
+                        detail = error_state.get('body') or error_state.get('last_error') or 'no response'
+                        self.metrics['google_last_error'] = f"HTTP {status}: {detail}"
+                        consecutive_failures += 1
+                        if consecutive_failures >= max_consecutive_failures:
+                            if not self.metrics['google_stopped_early_reason']:
+                                self.metrics['google_stopped_early_reason'] = 'consecutive_failures'
+                            logger.warning(
+                                f"{site_name}: Stopping early after {consecutive_failures} consecutive failed queries"
+                            )
+                            stop = True
                         break
 
-                if not data:
-                    status = error_state.get('status')
-                    detail = error_state.get('body') or error_state.get('last_error') or 'no response'
-                    self.metrics['google_last_error'] = f"HTTP {status}: {detail}"
-                    consecutive_failures += 1
-                    if consecutive_failures >= max_consecutive_failures:
-                        if not self.metrics['google_stopped_early_reason']:
-                            self.metrics['google_stopped_early_reason'] = 'consecutive_failures'
+                    consecutive_failures = 0
+                    succeeded += 1
+                    organic = data.get('organic', []) or []
+                    for item in organic:
+                        link = item.get('link', '')
+                        self.watch_company_from_url(link, via='search')
+                        netloc = urlsplit(link).netloc.lower()
+                        board = next((name for dom, name in domain_to_name.items() if dom in netloc), 'Search')
+                        self._handle_search_item(
+                            item.get('title', ''),
+                            link,
+                            item.get('snippet', ''),
+                            f"Serper-{board}",
+                            site_name,
+                            jobs,
+                        )
+
+                    if len(organic) < max_results:
+                        break
+                    if page == max_pages:
+                        # Still full on the last page we fetch: some results were cut off.
+                        self.metrics['google_queries_saturated'] += 1
                         logger.warning(
-                            f"{site_name}: Stopping early after {consecutive_failures} consecutive failed queries"
+                            f"{site_name}: query still returned a full page after {max_pages} page(s); "
+                            f"some results were cut off: {query[:80]}…"
                         )
                         break
+                    self.metrics['google_extra_pages'] += 1
                     await asyncio.sleep(next_query_delay())
-                    continue
 
-                consecutive_failures = 0
-                for item in data.get('organic', []) or []:
-                    link = item.get('link', '')
-                    netloc = urlsplit(link).netloc.lower()
-                    board = next((name for dom, name in domain_to_name.items() if dom in netloc), 'Search')
-                    self._handle_search_item(
-                        item.get('title', ''),
-                        link,
-                        item.get('snippet', ''),
-                        f"Serper-{board}",
-                        site_name,
-                        jobs,
-                    )
-
+                if stop:
+                    break
                 await asyncio.sleep(next_query_delay())
 
+            if succeeded:
+                self.state['serper_last_run'] = time.time()
             health_tracker.record_success(site_name, len(jobs))
-            logger.info(f"{site_name}: Found {len(jobs)} new jobs from {total_queries} queries")
+            logger.info(f"{site_name}: Found {len(jobs)} new jobs from {requests_made} requests")
         except Exception as e:
             health_tracker.record_failure(site_name, str(e))
             logger.error(f"{site_name} error: {e}")
 
         return jobs
+
+    # ============= JOB BOARD POLLING (GREENHOUSE / LEVER / ASHBY / RECRUITEE) =============
+    def watch_company_from_url(self, url: str, via: str) -> bool:
+        """Add the company behind a job-board URL to the watchlist. Returns True if new."""
+        if not JOB_BOARDS_CONFIG.get('enabled', False):
+            return False
+        key = board_key_from_url(url)
+        if not key or key in self.watchlist:
+            return False
+        self.watchlist[key] = {'added': time.time(), 'via': via, 'fails': 0}
+        self.metrics['boards_discovered'] += 1
+        logger.info(f"JobBoards: Watching new company {key} (found via {via})")
+        return True
+
+    async def discover_board_companies(self):
+        """Every `discovery_every_days`, run a wide Google search (past month, up to 100 results
+        per keyword) over the boards the bot can poll, purely to grow the watchlist. These
+        results never trigger alerts."""
+        cfg = JOB_BOARDS_CONFIG
+        site_name = "BoardDiscovery"
+        if not cfg.get('enabled', False) or not SERPER_API_KEY:
+            return
+        every_days = float(cfg.get('discovery_every_days', 7) or 0)
+        days_since = (time.time() - float(self.state.get('discovery_last_run') or 0)) / 86400
+        if every_days <= 0 or days_since < every_days:
+            return
+
+        search_config = load_google_search_config()
+        settings = search_config.get('settings', {}) or {}
+        keywords = search_config.get('keywords', [])
+        sites = search_config.get('sites', [])
+        pollable = {
+            str(s.get('domain')) for s in sites
+            if str(s.get('domain') or '') in POLLABLE_SITE_DOMAINS
+        }
+        if not keywords or not pollable:
+            return
+        queries = self._build_serper_queries(keywords, sites, [], only_domains=pollable)
+        num = max(10, min(100, int(cfg.get('discovery_results_per_query', 100))))
+        time_filter = str(cfg.get('discovery_time_filter', 'qdr:m')).strip()
+
+        succeeded = 0
+        before = len(self.watchlist)
+        for query in queries:
+            payload: dict[str, Any] = {'q': query, 'num': num}
+            if time_filter:
+                payload['tbs'] = time_filter
+            error_state: dict[str, Any] = {}
+            data = await self._serper_request(payload, settings, error_state)
+            self.metrics['boards_discovery_queries'] += 1
+            if not data:
+                logger.warning(
+                    f"{site_name}: query failed (HTTP {error_state.get('status')}): "
+                    f"{error_state.get('body') or error_state.get('last_error')}"
+                )
+                if error_state.get('rate_limited') or error_state.get('status') in (400, 401, 403):
+                    break
+                continue
+            succeeded += 1
+            for item in data.get('organic', []) or []:
+                self.watch_company_from_url(item.get('link', ''), via='discovery')
+            await asyncio.sleep(1.0)
+
+        if succeeded:
+            self.state['discovery_last_run'] = time.time()
+        logger.info(
+            f"{site_name}: {len(self.watchlist) - before} new companies from {succeeded} queries "
+            f"(watchlist: {len(self.watchlist)})"
+        )
+
+    async def poll_job_boards(self) -> list[dict]:
+        """Fetch every watched company's open jobs straight from its job board's public API
+        and send the mobile roles posted within `max_job_age_days` that pass the filters."""
+        jobs: list[dict] = []
+        site_name = "JobBoards"
+        cfg = JOB_BOARDS_CONFIG
+        if not cfg.get('enabled', False):
+            return jobs
+
+        configured = {
+            key for key in (normalize_board_key(k) for k in (cfg.get('companies') or [])) if key
+        }
+        for key in configured:
+            self.watchlist.setdefault(key, {'added': time.time(), 'via': 'config', 'fails': 0})
+        keys = sorted(self.watchlist)
+        if not keys:
+            logger.info(f"{site_name}: Watchlist is empty (it fills from Google results)")
+            return jobs
+
+        max_age_seconds = float(cfg.get('max_job_age_days', 7)) * 86400
+        remove_after = max(1, int(cfg.get('remove_after_failures', 5)))
+        now = time.time()
+
+        results = await asyncio.gather(*(fetch_board_postings(key) for key in keys))
+
+        ok = 0
+        last_error = ''
+        for key, (postings, error) in zip(keys, results):
+            entry = self.watchlist.get(key, {})
+            if postings is None:
+                self.metrics['boards_failed'] += 1
+                last_error = f"{key}: {error}"
+                entry['fails'] = int(entry.get('fails', 0)) + 1
+                if entry['fails'] >= remove_after and key not in configured:
+                    self.watchlist.pop(key, None)
+                    self.metrics['boards_removed'] += 1
+                    logger.info(f"{site_name}: Stopped watching {key} after {entry['fails']} failed checks ({error})")
+                else:
+                    logger.info(f"{site_name}: {key} check failed ({error})")
+                continue
+
+            ok += 1
+            entry['fails'] = 0
+            entry['last_ok'] = now
+            for posting in postings:
+                self.metrics['boards_jobs_scanned'] += 1
+                # Most of a company's jobs aren't mobile roles: skip those quietly.
+                if not self.title_passes_filter(posting['title']):
+                    continue
+                posted_at = posting.get('posted_at')
+                if posted_at and now - posted_at > max_age_seconds:
+                    self.metrics['boards_jobs_too_old'] += 1
+                    continue
+                sent_before = len(jobs)
+                self._consider_job(posting, site_name, jobs)
+                if len(jobs) > sent_before:
+                    entry['last_match'] = now
+
+        self.metrics['boards_polled'] = ok
+        self._cap_watchlist(int(cfg.get('max_companies', 400)), configured)
+        self.metrics['boards_watchlist'] = len(self.watchlist)
+
+        if ok:
+            health_tracker.record_success(site_name, len(jobs))
+        else:
+            health_tracker.record_failure(site_name, f"all {len(keys)} board checks failed; last: {last_error}")
+        logger.info(
+            f"{site_name}: Found {len(jobs)} new jobs from {ok}/{len(keys)} company boards "
+            f"({self.metrics['boards_failed']} failed)"
+        )
+        return jobs
+
+    def _cap_watchlist(self, max_companies: int, keep: set[str]):
+        """Keep the watchlist at most max_companies long, dropping the companies that have gone
+        longest without a matching job (hand-configured ones are always kept)."""
+        if max_companies <= 0 or len(self.watchlist) <= max_companies:
+            return
+        removable = sorted(
+            (k for k in self.watchlist if k not in keep),
+            key=lambda k: float(self.watchlist[k].get('last_match') or self.watchlist[k].get('added') or 0),
+        )
+        for key in removable[: len(self.watchlist) - max_companies]:
+            self.watchlist.pop(key, None)
+            self.metrics['boards_removed'] += 1
 
     # ============= STARTUP JOBS API =============
     async def scrape_startup_jobs(self) -> list[dict]:
@@ -1417,10 +1921,18 @@ def build_status_message(
 
     lines.append("")
     lines.append(f"🆕 New jobs this run: {new_job_count}")
-    lines.append(
-        f"🔎 Search queries: {metrics.get('google_queries_executed', 0)}"
-        f"/{metrics.get('google_queries_available', 0)}"
-    )
+    if metrics.get('google_skipped_schedule'):
+        lines.append("🔎 Google search: not due this run")
+    else:
+        lines.append(
+            f"🔎 Search queries: {metrics.get('google_queries_executed', 0)}"
+            f"/{metrics.get('google_queries_available', 0)}"
+        )
+    if metrics.get('boards_watchlist'):
+        lines.append(
+            f"🏢 Company boards checked: {metrics.get('boards_polled', 0)}"
+            f"/{metrics.get('boards_watchlist', 0)}"
+        )
     rejected_title = metrics.get('jobs_rejected_title', 0)
     if rejected_title:
         lines.append(f"🔤 Rejected by title filter: {rejected_title}")
@@ -1485,6 +1997,10 @@ async def send_run_status(scraper: 'JobSiteScraper', new_jobs: list[dict], issue
             state['heartbeat_date'] = today
         else:
             logger.warning("Failed to send failure alert")
+        return
+
+    if last_signature and scraper.metrics.get('google_skipped_schedule'):
+        # Google search didn't run this time, so we can't tell yet whether the problem cleared.
         return
 
     if last_signature:
@@ -1586,6 +2102,8 @@ async def main(dry_run: bool = False) -> list[str]:
         start_time = datetime.now()
         # Serper first: when the same role also comes from Startup Jobs, the ATS link wins.
         new_jobs = await scraper.scrape_serper_search()
+        await scraper.discover_board_companies()
+        new_jobs += await scraper.poll_job_boards()
         new_jobs += await scraper.scrape_startup_jobs()
         elapsed = (datetime.now() - start_time).total_seconds()
 

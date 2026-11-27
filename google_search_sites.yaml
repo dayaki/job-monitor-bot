@@ -1,18 +1,23 @@
 # Serper.dev search configuration — what the bot searches Google for.
 #
 # How it works:
-#   - Each entry under 'keywords' becomes ONE combined query across all 'sites' via
+#   - Each entry under 'keywords' becomes one combined query per site GROUP via
 #     (site:a OR site:b ...), e.g.:
 #       "React Native" (site:greenhouse.io OR site:lever.co OR ...)
 #     plus any query_negative_terms below (e.g. -onsite -hybrid).
 #   - Results are then filtered by sites_config.yaml (title filter, exclude list).
+#   - Every result on Greenhouse, Lever, Ashby or Recruitee also adds that company to the
+#     job-board watchlist (sites_config.yaml → job_boards), whose boards are then checked
+#     directly on every run.
 #   - Requires the SERPER_API_KEY secret (get a key at https://serper.dev).
 
 settings:
   enabled: true
-  # Results per query. ≤10 costs 1 Serper credit; >10 costs a flat 2 (up to 100). 10 is
-  # plenty here — fresh postings per keyword in the time window are rarely more than 10.
+  # Results per page. ≤10 costs 1 Serper credit; >10 costs a flat 2 (up to 100).
   max_results_per_query: 10
+  # Fetch page 2 (1 more credit) only when page 1 came back full, i.e. results were being
+  # cut off. A warning is logged if the last page fetched is still full.
+  max_pages_per_query: 2
   min_seconds_between_queries: 2.0
   # Tolerate a few transient (non-rate-limit) failures before aborting the run.
   max_consecutive_failures: 3
@@ -20,21 +25,22 @@ settings:
   # so onsite/hybrid roles are returned too (you filter by opening the link yourself).
   query_negative_terms: []
 
-  # Serper does NOT rotate: every run fires one combined query per keyword across ALL
-  # boards, so worst-case alert latency == the workflow cron interval (currently 4h).
-  # Credits/run = #keywords × (1 if max_results<=10 else 2) × max(1, #countries).
-  # Here: 3 × 1 (num=10) × 1 = 3/run → ~18/day → ~20 weeks on the free ~2,500 credits.
+  # Run the Google search at most this often (hours). The workflow runs every 4h; the
+  # watched company boards are checked on every run, so Google only needs to catch jobs at
+  # companies not on the watchlist yet. 0 = search on every run.
+  # Credits per search = #keywords × #site groups (+1 per extra page) × max(1, #countries).
+  # Here: 3 × 2 = 6 per search → 2 searches/day ≈ 12 credits/day (+ weekly discovery, see
+  # sites_config.yaml → job_boards).
+  serper_min_hours_between_runs: 12
+  # Past day. With searches 12h apart, each window overlaps the previous one.
   serper_time_filter: "qdr:d"        # qdr:h/d/w/m/y = past hour/day/week/month/year ("" = no filter)
-  # Country ranking bias (Google "gl"). One request runs PER (keyword, country), so total
-  # searches/run = #keywords × #countries. [] = a single unbiased search — a good default,
-  # since at typical low daily volume the top-10 already captures everything. To expand by
-  # region (only useful if a keyword exceeds 10 fresh results), list ISO codes, e.g.
-  # ["us", "gb", "ca", "de", "nl"] — note each country multiplies credits.
+  # Country ranking bias (Google "gl"). One request runs PER (query, country). [] = a single
+  # unbiased search. Each country multiplies credits.
   serper_countries: []
   serper_max_retries_per_query: 2
   serper_stop_on_rate_limit: true
 
-# Keywords to search for. Each becomes one combined-site query. Use quotes for exact
+# Keywords to search for. Each becomes one query per site group. Use quotes for exact
 # phrases; ("A" OR "B") groups variants into a single query (one credit).
 # Avoid bare single words like Swift: it also matches SWIFT banking/payments roles.
 keywords:
@@ -42,29 +48,80 @@ keywords:
   - '("iOS Developer" OR "iOS Engineer" OR "Swift Developer" OR "Swift Engineer")'
   - '("Mobile Developer" OR "Mobile Engineer")'
 
-# Job board sites. Serper folds these into one combined query per keyword:
+# Job board sites, split into groups. Each group becomes its own query per keyword:
 #   {keyword} (site:greenhouse.io OR site:lever.co OR ...)
-# Google only reads about 32 words of a query, so keep this list short: past that limit
-# the sites at the end of the list are silently ignored.
+# Google only reads about 32 words of a query (site:, OR and the keyword words all count),
+# so each group must stay small: the longest keyword above is 11 words, which leaves room
+# for about 10 sites per group. A warning is logged if a query goes over.
 sites:
-  # ===== ATS Platforms =====
+  # ===== Group 1: ATS platforms (Greenhouse/Lever/Ashby/Recruitee are also polled directly) =====
   - domain: "greenhouse.io"
     name: "Greenhouse"
+    group: 1
 
   - domain: "ashbyhq.com"
     name: "Ashby"
+    group: 1
 
   - domain: "lever.co"
     name: "Lever"
+    group: 1
 
-  - domain: "jobs.workable.com"
+  # apply.workable.com is where companies' Workable job pages live (jobs.workable.com is
+  # Workable's own job search site).
+  - domain: "apply.workable.com"
     name: "Workable"
+    group: 1
 
   - domain: "wellfound.com"
     name: "Wellfound"
+    group: 1
 
   - domain: "recruitee.com"
     name: "Recruitee"
+    group: 1
 
   - domain: "applytojob.com"
     name: "ApplyToJob"
+    group: 1
+
+  # ===== Group 2: European ATS platforms, then large-company and other ATS platforms =====
+  - domain: "jobs.personio.de"
+    name: "Personio"
+    group: 2
+
+  - domain: "jobs.personio.com"
+    name: "Personio"
+    group: 2
+
+  - domain: "teamtailor.com"
+    name: "Teamtailor"
+    group: 2
+
+  - domain: "join.com"
+    name: "JOIN"
+    group: 2
+
+  - domain: "homerun.co"
+    name: "Homerun"
+    group: 2
+
+  - domain: "jobs.smartrecruiters.com"
+    name: "SmartRecruiters"
+    group: 2
+
+  - domain: "myworkdayjobs.com"
+    name: "Workday"
+    group: 2
+
+  - domain: "bamboohr.com"
+    name: "BambooHR"
+    group: 2
+
+  - domain: "breezy.hr"
+    name: "Breezy"
+    group: 2
+
+  - domain: "ats.rippling.com"
+    name: "Rippling"
+    group: 2
