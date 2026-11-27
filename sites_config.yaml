@@ -18,11 +18,13 @@ job_boards:
   remove_after_failures: 5
   # Upper bound on the watchlist; the companies with no matching job for longest go first.
   max_companies: 400
-  # Wide Google search that only grows the watchlist (never alerts): past month, up to 100
-  # results per keyword, over the pollable boards. 3 keywords × 2 credits = 6 credits a run.
+  # Wide Google search that only grows the watchlist (never alerts): past month, over the
+  # pollable boards, up to discovery_pages_per_query pages of 10 per keyword (free Serper
+  # accounts don't allow more than 10 results per request). Paging stops early when a page
+  # isn't full. Up to 3 keywords × 5 pages = 15 credits a week.
   discovery_every_days: 7
   discovery_time_filter: "qdr:m"
-  discovery_results_per_query: 100
+  discovery_pages_per_query: 5
   # Companies to always watch, as "<board>:<company>" from the board URL, e.g.
   #   "greenhouse:stripe"   (boards.greenhouse.io/stripe)
   #   "lever:palantir"      (jobs.lever.co/palantir; jobs.eu.lever.co → "lever-eu:<name>")

@@ -83,7 +83,7 @@ sites:
     group: 2
 ```
 
-Credits per Google search = `#keywords × #site groups` (+1 for each extra page). With 3 keywords, 2 groups and a search every 12h that's ~12 credits/day, plus 6 credits for the weekly discovery search.
+Credits per Google search = `#keywords × #site groups` (+1 for each extra page). With 3 keywords, 2 groups and a search every 12h that's ~12 credits/day, plus up to 15 credits a week for the discovery search (pages of 10: free Serper accounts reject more than 10 results per request).
 
 ### `sites_config.yaml` — filtering, alerts, runtime tuning
 

@@ -231,6 +231,8 @@ BOARD_NAME_KEYS = {
     'personio', 'teamtailor', 'join', 'homerun', 'smartrecruiters', 'workday', 'bamboohr',
     'breezy', 'breezyhr', 'rippling',
 }
+# A title fragment that is just a site name, e.g. "Myworkdayjobs.com" (not "Node.js").
+_DOMAIN_PART_RE = re.compile(r'^[\w-]+(?:\.[\w-]+)*\.(?:com|io|co|hr|de|org|jobs)$', re.IGNORECASE)
 TITLE_SEPARATOR_RE = re.compile(r'\s+(?:-|–|—|\||@|·)\s+')
 GREENHOUSE_TITLE_RE = re.compile(r'^job application for\s+(.+)\s+at\s+(.+)$', re.IGNORECASE)
 
@@ -269,7 +271,9 @@ def split_title_and_company(raw_title: str, url: str) -> tuple[str, str]:
         return role, company or _prettify_slug(slug)
 
     parts = [p.strip() for p in TITLE_SEPARATOR_RE.split(title) if p.strip()]
-    parts = [p for p in parts if _squash(p) not in BOARD_NAME_KEYS] or parts
+    parts = [
+        p for p in parts if _squash(p) not in BOARD_NAME_KEYS and not _DOMAIN_PART_RE.match(p)
+    ] or parts
     slug_key = _squash(slug)
 
     if slug_key:
@@ -1074,7 +1078,10 @@ class JobSiteScraper:
     @staticmethod
     def _job_text(job: dict) -> str:
         """Title + snippet + structured location (when the source has one), for matching."""
-        return f"{job.get('title', '')} {job.get('description', '')} {job.get('location_text', '')}"
+        return (
+            f"{job.get('title', '')} {job.get('description', '')} "
+            f"{job.get('location_text', '')} {job.get('url_text', '')}"
+        )
 
     def title_passes_filter(self, title: str) -> bool:
         """True when the title names one of title_must_include_any (if set) AND one of
@@ -1168,6 +1175,8 @@ class JobSiteScraper:
             'description': snippet or '',
             # Kept for the exclude phrases (e.g. "Siliguri") once it's split off the title.
             'location_text': location,
+            # Workday and others put the job's city in the link (…/job/Chennai---Taramani/…).
+            'url_text': urlsplit(job_url).path,
         }, site_name, jobs)
 
     def _consider_job(self, job: dict, site_name: str, jobs: list[dict]):
@@ -1485,33 +1494,45 @@ class JobSiteScraper:
         if not keywords or not pollable:
             return
         queries = self._build_serper_queries(keywords, sites, [], only_domains=pollable)
-        num = max(10, min(100, int(cfg.get('discovery_results_per_query', 100))))
+        # Pages of 10: free Serper accounts reject num > 10 ("Query pattern not allowed").
+        pages = max(1, min(10, int(cfg.get('discovery_pages_per_query', 5))))
         time_filter = str(cfg.get('discovery_time_filter', 'qdr:m')).strip()
 
         succeeded = 0
+        failed = False
         before = len(self.watchlist)
         for query in queries:
-            payload: dict[str, Any] = {'q': query, 'num': num}
-            if time_filter:
-                payload['tbs'] = time_filter
-            error_state: dict[str, Any] = {}
-            data = await self._serper_request(payload, settings, error_state)
-            self.metrics['boards_discovery_queries'] += 1
-            if not data:
-                logger.warning(
-                    f"{site_name}: query failed (HTTP {error_state.get('status')}): "
-                    f"{error_state.get('body') or error_state.get('last_error')}"
-                )
-                if error_state.get('rate_limited') or error_state.get('status') in (400, 401, 403):
+            for page in range(1, pages + 1):
+                payload: dict[str, Any] = {'q': query, 'num': 10}
+                if page > 1:
+                    payload['page'] = page
+                if time_filter:
+                    payload['tbs'] = time_filter
+                error_state: dict[str, Any] = {}
+                data = await self._serper_request(payload, settings, error_state)
+                self.metrics['boards_discovery_queries'] += 1
+                if not data:
+                    logger.warning(
+                        f"{site_name}: query failed (HTTP {error_state.get('status')}): "
+                        f"{error_state.get('body') or error_state.get('last_error')}"
+                    )
+                    failed = True
                     break
-                continue
-            succeeded += 1
-            for item in data.get('organic', []) or []:
-                self.watch_company_from_url(item.get('link', ''), via='discovery')
-            await asyncio.sleep(1.0)
+                succeeded += 1
+                organic = data.get('organic', []) or []
+                for item in organic:
+                    self.watch_company_from_url(item.get('link', ''), via='discovery')
+                await asyncio.sleep(1.0)
+                if len(organic) < 10:
+                    break
+            if failed:
+                break
 
-        if succeeded:
+        if succeeded and not failed:
             self.state['discovery_last_run'] = time.time()
+        elif failed:
+            # Try again in a day rather than on every run.
+            self.state['discovery_last_run'] = time.time() - max(0.0, every_days - 1) * 86400
         logger.info(
             f"{site_name}: {len(self.watchlist) - before} new companies from {succeeded} queries "
             f"(watchlist: {len(self.watchlist)})"

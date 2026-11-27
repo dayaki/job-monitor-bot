@@ -13,7 +13,7 @@
 
 settings:
   enabled: true
-  # Results per page. ≤10 costs 1 Serper credit; >10 costs a flat 2 (up to 100).
+  # Results per page (1 credit). Keep at 10: free Serper accounts reject anything higher.
   max_results_per_query: 10
   # Fetch page 2 (1 more credit) only when page 1 came back full, i.e. results were being
   # cut off. A warning is logged if the last page fetched is still full.
@@ -29,8 +29,8 @@ settings:
   # watched company boards are checked on every run, so Google only needs to catch jobs at
   # companies not on the watchlist yet. 0 = search on every run.
   # Credits per search = #keywords × #site groups (+1 per extra page) × max(1, #countries).
-  # Here: 3 × 2 = 6 per search → 2 searches/day ≈ 12 credits/day (+ weekly discovery, see
-  # sites_config.yaml → job_boards).
+  # Here: 3 × 2 = 6 per search → 2 searches/day ≈ 12 credits/day (+ up to 15 a week for
+  # discovery, see sites_config.yaml → job_boards).
   serper_min_hours_between_runs: 12
   # Past day. With searches 12h apart, each window overlaps the previous one.
   serper_time_filter: "qdr:d"        # qdr:h/d/w/m/y = past hour/day/week/month/year ("" = no filter)
