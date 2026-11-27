@@ -14,7 +14,7 @@ startup_jobs:
   search_terms:
     - "iOS"
     - "React Native"
-    - "Mobile"
+    - "Mobile Engineer"   # plain "Mobile" pulled in phlebotomists, sales reps, Mobile AL...
     - "Swift"
   # Ask for jobs published in the last N days. Keep this above 1 day + the schedule
   # interval because of the ~24h delay; jobs already sent are skipped, so overlap is free.
@@ -158,9 +158,40 @@ title_filter:
     - "ios"
     - "react native"
     - "reactnative"
-    - "mobile"
     - "swift"
     - "swiftui"
+    # "mobile" on its own matches far too much ("Mobile Phlebotomist", "Mobile Network
+    # Engineer", "Mobile Crane Engineer", the city of Mobile, AL), so it only counts right
+    # next to a software word. Punctuation is ignored, so "engineer mobile" also matches
+    # "Software Engineer, Mobile" and "Engineer - Mobile".
+    - "mobile engineer"
+    - "mobile engineers"
+    - "mobile engineering"
+    - "mobile developer"
+    - "mobile developers"
+    - "mobile development"
+    - "mobile dev"
+    - "mobile software"
+    - "mobile app"
+    - "mobile apps"
+    - "mobile application"
+    - "mobile applications"
+    - "mobile platform"
+    - "mobile product engineer"
+    - "mobile lead"
+    - "mobile tech lead"
+    - "mobile architect"
+    - "head of mobile"
+    - "engineer mobile"
+    - "engineering mobile"
+    - "developer mobile"
+    - "lead mobile"
+    - "architect mobile"
+    - "developpeur mobile"    # French
+    - "mobile entwickler"     # German
+    - "entwickler mobile"
+    - "desarrollador mobile"  # Spanish
+    - "desenvolvedor mobile"  # Portuguese
   # ...AND one of these job-type words, so "Mobile Phlebotomist" or "SWIFT Payments
   # Analyst" are dropped. Accents are ignored ("Développeur" matches "developpeur").
   # Remove every entry (title_must_also_include_any: []) to turn this part off.
@@ -185,6 +216,10 @@ title_filter:
     - "desarrollador"     # Spanish
     - "desenvolvedor"     # Portuguese
     - "ontwikkelaar"      # Dutch
+  # Drop any title containing one of these, even if it passes the rules above.
+  title_exclude_any:
+    - "mobile al"         # the city of Mobile, Alabama ("Field Service Engineer - Mobile, AL")
+    - "mobile alabama"
 
 # Heartbeat / failure alerts so silence means "no new jobs", not "the bot broke".
 notifications:

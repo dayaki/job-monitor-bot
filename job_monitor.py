@@ -608,6 +608,9 @@ class JobSiteScraper:
             TITLE_FILTER_CONFIG.get('title_must_also_include_any'), []
         )
         self._title_role_phrases = compile_phrases(self.title_must_also_include_any)
+        self._title_exclude_phrases = compile_phrases(
+            coerce_string_list(TITLE_FILTER_CONFIG.get('title_exclude_any'), [])
+        )
         # Drop jobs whose structured country (from sources that provide one, e.g. Startup
         # Jobs) is in this list.
         self.exclude_country_codes = {
@@ -769,7 +772,9 @@ class JobSiteScraper:
 
     def title_passes_filter(self, title: str) -> bool:
         """True when the title names one of title_must_include_any (if set) AND one of
-        title_must_also_include_any (if set)."""
+        title_must_also_include_any (if set), and none of title_exclude_any."""
+        if self._title_exclude_phrases and first_matching_phrase(title, self._title_exclude_phrases):
+            return False
         if self._title_phrases and first_matching_phrase(title, self._title_phrases) is None:
             return False
         if self._title_role_phrases and first_matching_phrase(title, self._title_role_phrases) is None:
