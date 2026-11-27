@@ -16,6 +16,7 @@ import random
 import re
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -242,10 +243,12 @@ def split_title_and_company(raw_title: str, url: str) -> tuple[str, str]:
 
 
 def normalize_for_match(text: str) -> str:
-    """Lowercase, turn punctuation into spaces and pad with spaces, so phrase matching is
-    whole-word and ignores punctuation: "Remote (US)", "Remote - US" and "remote, us" all
-    become " remote us ", and "india" never matches inside "Indiana"."""
-    return ' ' + ' '.join(re.sub(r'[^a-z0-9]+', ' ', (text or '').lower()).split()) + ' '
+    """Lowercase, strip accents, turn punctuation into spaces and pad with spaces, so phrase
+    matching is whole-word and ignores punctuation and accents: "Remote (US)", "Remote - US"
+    and "remote, us" all become " remote us ", "Développeur" becomes "developpeur", and
+    "india" never matches inside "Indiana"."""
+    folded = unicodedata.normalize('NFKD', text or '').encode('ascii', 'ignore').decode('ascii')
+    return ' ' + ' '.join(re.sub(r'[^a-z0-9]+', ' ', folded.lower()).split()) + ' '
 
 
 def compile_phrases(terms: list[str]) -> list[tuple[str, str]]:
@@ -599,6 +602,12 @@ class JobSiteScraper:
             TITLE_FILTER_CONFIG.get('title_must_include_any'), []
         )
         self._title_phrases = compile_phrases(self.title_must_include_any)
+        # ...and, when non-empty, also one of these job-type words ("engineer", "developer"…),
+        # so "Mobile Phlebotomist" or "SWIFT Payments Analyst" don't get through.
+        self.title_must_also_include_any = coerce_string_list(
+            TITLE_FILTER_CONFIG.get('title_must_also_include_any'), []
+        )
+        self._title_role_phrases = compile_phrases(self.title_must_also_include_any)
         # Drop jobs whose structured country (from sources that provide one, e.g. Startup
         # Jobs) is in this list.
         self.exclude_country_codes = {
@@ -619,6 +628,7 @@ class JobSiteScraper:
             'jobs_duplicate_across_sources': 0,
             'jobs_accepted_exception': 0,
             'startupjobs_requests': 0,
+            'startupjobs_terms_cut_off': 0,
             'startupjobs_last_error': '',
         }
 
@@ -758,10 +768,13 @@ class JobSiteScraper:
         return f"{job.get('title', '')} {job.get('description', '')} {job.get('location_text', '')}"
 
     def title_passes_filter(self, title: str) -> bool:
-        """True when no title filter is configured or the role title names one of its terms."""
-        if not self._title_phrases:
-            return True
-        return first_matching_phrase(title, self._title_phrases) is not None
+        """True when the title names one of title_must_include_any (if set) AND one of
+        title_must_also_include_any (if set)."""
+        if self._title_phrases and first_matching_phrase(title, self._title_phrases) is None:
+            return False
+        if self._title_role_phrases and first_matching_phrase(title, self._title_role_phrases) is None:
+            return False
+        return True
 
     def location_hint(self, job: dict) -> str:
         """Short location label for the Telegram message, independent of the filter mode
@@ -798,6 +811,7 @@ class JobSiteScraper:
             f"  jobs_duplicate_across_sources={self.metrics['jobs_duplicate_across_sources']}\n"
             f"  jobs_accepted_exception={self.metrics['jobs_accepted_exception']}\n"
             f"  startupjobs_requests={self.metrics['startupjobs_requests']}\n"
+            f"  startupjobs_terms_cut_off={self.metrics['startupjobs_terms_cut_off']}\n"
             f"  startupjobs_last_error={self.metrics['startupjobs_last_error'] or 'none'}"
         )
 
@@ -883,6 +897,10 @@ class JobSiteScraper:
         job['location_reason'] = location_result['reason']
         if not job.get('location_hint'):
             job['location_hint'] = self.location_hint(job)
+        logger.info(
+            f"{site_name}: Accepted: {title[:100]} @ {job.get('company', '')[:40]} "
+            f"[{job['location_hint']}]"
+        )
         jobs.append(job)
         self.queue_job_id(job_id)
         if title_key:
@@ -1080,7 +1098,8 @@ class JobSiteScraper:
         try:
             for term in terms:
                 cursor = None
-                for _ in range(max_pages):
+                cut_off = False
+                for page in range(1, max_pages + 1):
                     params: dict[str, Any] = {'q': term, 'posted_after': posted_after, 'limit': 50}
                     if cursor is not None:
                         params['starting_after'] = cursor
@@ -1115,7 +1134,18 @@ class JobSiteScraper:
                     cursor = data.get('next_cursor')
                     if not data.get('has_more') or cursor is None:
                         break
+                    if page == max_pages:
+                        cut_off = True
+                        break
                     await asyncio.sleep(min_gap)
+
+                if cut_off:
+                    self.metrics['startupjobs_terms_cut_off'] += 1
+                    logger.warning(
+                        f"{site_name}: '{term}' still had more results after {max_pages} pages; "
+                        "older matches in the lookback window were skipped "
+                        "(raise max_pages_per_term or lower lookback_days)"
+                    )
 
                 if stop:
                     logger.warning(f"{site_name}: Stopping early: {self.metrics['startupjobs_last_error']}")
