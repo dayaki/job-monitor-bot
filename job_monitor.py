@@ -73,6 +73,7 @@ CONFIG = load_config()
 REQUEST_CONFIG = CONFIG.get('request', {})
 LOCATION_FILTER_CONFIG = CONFIG.get('location_filter', {})
 TITLE_FILTER_CONFIG = CONFIG.get('title_filter', {}) or {}
+IGNORE_COMPANIES_CONFIG = CONFIG.get('ignore_companies') or []
 STARTUPJOBS_CONFIG = CONFIG.get('startup_jobs', {}) or {}
 JOB_BOARDS_CONFIG = CONFIG.get('job_boards', {}) or {}
 NOTIFICATIONS_CONFIG = CONFIG.get('notifications', {})
@@ -322,18 +323,24 @@ COMPANY_SUFFIXES = {
 }
 
 
+def company_key(name: str) -> str:
+    """Comparable form of a company name or board slug: "Acme Corp, Inc." / "acme-corp" ->
+    "acmecorp" (case, punctuation, accents and trailing Inc/Ltd/GmbH… ignored)."""
+    words = normalize_for_match(name).split()
+    while words and words[-1] in COMPANY_SUFFIXES:
+        words.pop()
+    return ''.join(words)
+
+
 def title_company_key(title: str, company: str) -> str:
     """Source-independent key for "this role at this company", so the same opening found on
     Greenhouse via Google and again on startup.jobs (which copies ATS listings) is sent once.
     Returns '' when the company is unknown (no cross-source dedup is possible then)."""
-    words = normalize_for_match(company).split()
-    while words and words[-1] in COMPANY_SUFFIXES:
-        words.pop()
-    company_key = ''.join(words)
+    company_key_ = company_key(company)
     role_key = _squash(title)
-    if not company_key or not role_key:
+    if not company_key_ or not role_key:
         return ''
-    return 't:' + hashlib.md5(f"{company_key}|{role_key}".encode()).hexdigest()
+    return 't:' + hashlib.md5(f"{company_key_}|{role_key}".encode()).hexdigest()
 
 
 def redact_url(url: str) -> str:
@@ -903,6 +910,14 @@ class JobSiteScraper:
         self._title_exclude_phrases = compile_phrases(
             coerce_string_list(TITLE_FILTER_CONFIG.get('title_exclude_any'), [])
         )
+        # Companies never to alert on or watch (e.g. aggregators that repost other companies'
+        # jobs), compared as company_key() of the name or of the slug in the job link.
+        self.ignored_companies = {
+            key for key in (
+                company_key(str(entry).partition(':')[2] if ':' in str(entry) else str(entry))
+                for entry in (IGNORE_COMPANIES_CONFIG if isinstance(IGNORE_COMPANIES_CONFIG, list) else [])
+            ) if key
+        }
         # Drop jobs whose structured country (from sources that provide one, e.g. Startup
         # Jobs) is in this list.
         self.exclude_country_codes = {
@@ -921,6 +936,7 @@ class JobSiteScraper:
             'jobs_excluded_location': 0,
             'jobs_excluded_country': 0,
             'jobs_duplicate_across_sources': 0,
+            'jobs_ignored_company': 0,
             'jobs_accepted_exception': 0,
             'startupjobs_requests': 0,
             'startupjobs_terms_cut_off': 0,
@@ -1132,6 +1148,7 @@ class JobSiteScraper:
             f"  jobs_excluded_location={self.metrics['jobs_excluded_location']}\n"
             f"  jobs_excluded_country={self.metrics['jobs_excluded_country']}\n"
             f"  jobs_duplicate_across_sources={self.metrics['jobs_duplicate_across_sources']}\n"
+            f"  jobs_ignored_company={self.metrics['jobs_ignored_company']}\n"
             f"  jobs_accepted_exception={self.metrics['jobs_accepted_exception']}\n"
             f"  startupjobs_requests={self.metrics['startupjobs_requests']}\n"
             f"  startupjobs_terms_cut_off={self.metrics['startupjobs_terms_cut_off']}\n"
@@ -1188,6 +1205,12 @@ class JobSiteScraper:
         job_id = self.generate_job_id(job.get('dedup_url') or job['url'])
 
         if not self.is_new_job(job_id):
+            return
+
+        if self.is_ignored_company(job.get('company', ''), job.get('dedup_url') or job['url']):
+            self.metrics['jobs_ignored_company'] += 1
+            self.queue_job_id(job_id)
+            logger.info(f"{site_name}: Ignored company ({job.get('company', '')}): {title[:100]}")
             return
 
         country_code = str(job.get('country_code') or '').upper()
@@ -1458,12 +1481,24 @@ class JobSiteScraper:
         return jobs
 
     # ============= JOB BOARD POLLING (GREENHOUSE / LEVER / ASHBY / RECRUITEE) =============
+    def is_ignored_company(self, company: str = '', url: str = '', board_key: str = '') -> bool:
+        """True if the company name, the company slug in the link, or the watchlist key's
+        slug matches an ignore_companies entry."""
+        if not self.ignored_companies:
+            return False
+        candidates = {
+            company_key(company),
+            company_key(company_slug_from_url(url)) if url else '',
+            company_key((board_key or board_key_from_url(url)).partition(':')[2]) if (board_key or url) else '',
+        }
+        return bool((candidates - {''}) & self.ignored_companies)
+
     def watch_company_from_url(self, url: str, via: str) -> bool:
         """Add the company behind a job-board URL to the watchlist. Returns True if new."""
         if not JOB_BOARDS_CONFIG.get('enabled', False):
             return False
         key = board_key_from_url(url)
-        if not key or key in self.watchlist:
+        if not key or key in self.watchlist or self.is_ignored_company(board_key=key):
             return False
         self.watchlist[key] = {'added': time.time(), 'via': via, 'fails': 0}
         self.metrics['boards_discovered'] += 1
@@ -1552,6 +1587,10 @@ class JobSiteScraper:
         }
         for key in configured:
             self.watchlist.setdefault(key, {'added': time.time(), 'via': 'config', 'fails': 0})
+        for key in [k for k in self.watchlist if self.is_ignored_company(board_key=k)]:
+            self.watchlist.pop(key, None)
+            self.metrics['boards_removed'] += 1
+            logger.info(f"{site_name}: Stopped watching {key} (in ignore_companies)")
         keys = sorted(self.watchlist)
         if not keys:
             logger.info(f"{site_name}: Watchlist is empty (it fills from Google results)")

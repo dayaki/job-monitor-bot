@@ -32,6 +32,15 @@ job_boards:
   #   "recruitee:bunq"      (bunq.recruitee.com)
   companies: []
 
+# Companies to ignore everywhere: never alerted on (Google results, company boards, Startup
+# Jobs) and never added to the board watchlist. Use for aggregators that repost other
+# companies' jobs, so the same role doesn't arrive twice under two names. Matched against the
+# company name and the company name in the job link, ignoring case, punctuation and suffixes
+# like Inc/Ltd/GmbH ("Jobgether", "jobgether" and "Jobgether Inc" are the same). A board key
+# like "lever:jobgether" works too.
+ignore_companies:
+  - "Jobgether"
+
 # Startup Jobs (https://startup.jobs) — a second source, read through its free API.
 # Needs the STARTUPJOBS_API_KEY secret: create a free key at
 # https://startup.jobs/account/api_keys (it starts with sj_). Free tier: 20 requests/minute
