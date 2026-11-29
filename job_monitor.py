@@ -2155,7 +2155,7 @@ def build_status_message(
         for issue in issues:
             lines.append(f"• {html.escape(issue, quote=False)}")
     elif recovered:
-        lines = ["✅ <b>Job Monitor — Back to Normal</b>", f"📅 {now}", "", "Search is working again."]
+        lines = ["✅ <b>Job Monitor — Back to Normal</b>", f"📅 {now}", "", "The earlier problem has cleared."]
     else:
         lines = ["✅ <b>Job Monitor — Heartbeat</b>", f"📅 {now}"]
 
@@ -2239,8 +2239,12 @@ async def send_run_status(scraper: 'JobSiteScraper', new_jobs: list[dict], issue
             logger.warning("Failed to send failure alert")
         return
 
-    if last_signature and scraper.metrics.get('google_skipped_schedule'):
-        # Google search didn't run this time, so we can't tell yet whether the problem cleared.
+    if (
+        last_signature and scraper.metrics.get('google_skipped_schedule')
+        and re.search(r'search|serper', last_signature, re.IGNORECASE)
+    ):
+        # The alert was about Google search, which didn't run this time, so we can't tell yet
+        # whether the problem cleared. Other sources ran, so their problems can be cleared now.
         return
 
     if last_signature:
