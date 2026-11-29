@@ -65,6 +65,25 @@ startup_jobs:
   # Free tier allows 20 requests/minute; 3.1s apart stays under it however many pages.
   min_seconds_between_requests: 3.1
 
+# StartupMap (https://startupmap.one/jobs) — jobs at European startups, collected daily from
+# the companies' own career pages. No API key. The bot reads the public job sitemap (every
+# live job's link and posting date; robots.txt allows it, only /api is off-limits), keeps
+# the links whose words pass the title filter below (".../job/senior-ios-engineer-plum-…")
+# and opens each of those job pages once. Alerts link to the company's own posting, and a
+# Greenhouse/Lever/Ashby/Recruitee link also adds the company to the job_boards watchlist.
+# Location: the same exclude phrases as Google results, plus exclude_country_codes when the
+# page gives a country. Mobile roles are rare there (a few a month), but they're EU/UK ones.
+startupmap:
+  enabled: true
+  # Open the pages of mobile jobs posted within this many days (each only once). Going back
+  # further than max_job_age_days finds more companies to watch.
+  lookback_days: 90
+  # ...but only send jobs posted within this many days (same as job_boards).
+  max_job_age_days: 7
+  # At most this many job pages per run, newest first; the rest wait for the next run.
+  max_pages_per_run: 30
+  min_seconds_between_requests: 1.0
+
 # Location filtering for final alert eligibility.
 # remote/onsite/hybrid filtering is DISABLED (mode "off") — every matching result is sent;
 # you open the link and decide. To re-enable remote-first filtering (with a visa/relocation
@@ -73,9 +92,9 @@ startup_jobs:
 location_filter:
   location_filter_mode: "off"
   accept_unspecified_location: true
-  # Always-on exclude for Google results (works regardless of the mode above; Startup Jobs
-  # uses exclude_country_codes below instead): drop any result whose title or
-  # snippet contains one of these as whole words. Case and punctuation are ignored, so
+  # Always-on exclude for Google results, company boards and StartupMap (works regardless of
+  # the mode above; Startup Jobs uses exclude_country_codes below instead): drop any job
+  # whose title, snippet or location contains one of these as whole words. Case and punctuation are ignored, so
   # "remote us" matches "Remote (US)", "Remote - US" and "remote, US". Dots count as
   # punctuation too, so "U.S." reads as "u s" — that's why both spellings are listed.
   # Only the title and 2-line Google snippet are checked, not the full posting, so some
@@ -199,11 +218,10 @@ location_filter:
     - "must be based in australia"
     - "anz only"
     - "new zealand only"
-  # Drop jobs by country code (ISO 3166-1 alpha-2) for sources with a structured location —
-  # currently Startup Jobs. For those jobs this list ALONE decides location: the phrase list
-  # above only applies to Google results (which have no country). Jobs with no country
-  # (often worldwide remote) are kept. Americas, Europe, Africa, the Middle East, Japan and
-  # Korea are allowed.
+  # Drop jobs by country code (ISO 3166-1 alpha-2) for sources that give one — Startup Jobs,
+  # Lever/Recruitee boards and StartupMap. For Startup Jobs this list ALONE decides location
+  # (the phrase list above isn't applied), so its Americas, Europe, Africa, Middle East, Japan
+  # and Korea jobs are allowed. Jobs with no country (often worldwide remote) are kept.
   exclude_country_codes:
     # South Asia
     [IN, PK, BD, LK, NP, BT, MV,

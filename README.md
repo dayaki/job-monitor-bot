@@ -1,13 +1,14 @@
 # Job Monitor Bot
 
-Automated job-search bot that checks companies' job boards directly (Greenhouse, Lever, Ashby, Recruitee), searches Google (via [Serper.dev](https://serper.dev)) across job-board domains, and reads the [Startup Jobs](https://startup.jobs) API, then sends Telegram notifications for new postings matching your keywords. Runs on GitHub Actions with zero infrastructure costs.
+Automated job-search bot that checks companies' job boards directly (Greenhouse, Lever, Ashby, Recruitee), searches Google (via [Serper.dev](https://serper.dev)) across job-board domains, and reads [StartupMap](https://startupmap.one/jobs) and the [Startup Jobs](https://startup.jobs) API, then sends Telegram notifications for new postings matching your keywords. Runs on GitHub Actions with zero infrastructure costs.
 
 ## Features
 
 - **Google search via Serper.dev** — Real Google results across job-board domains using a single API key (no Google Cloud project or Custom Search Engine to set up)
 - **Direct job-board checks** — A self-building watchlist of companies on Greenhouse, Lever, Ashby and Recruitee whose boards are read through their free public APIs on every run: new roles within hours of posting, with real location, workplace type and (where given) salary
 - **Combined-site queries** — One Google query per keyword per site group via `(site:a OR site:b …)`, split so each stays under Google's ~32-word limit; a second page is fetched only when the first is full
-- **Startup Jobs API** — A second, free source with structured location, workplace type and salary
+- **StartupMap** — Jobs at European startups, collected daily from their own career pages; no key needed. The bot reads the public job sitemap and opens only the pages of mobile roles, once each; alerts link to the company's own posting and show salary and visa sponsorship where given
+- **Startup Jobs API** — Another free source with structured location, workplace type and salary
 - **Filtering** — A title filter (only iOS / React Native / mobile titles), an exclude list that drops roles restricted to regions you can't work from, and an optional remote-only mode with a visa/relocation exception
 - **Duplicate detection** — Tracks seen jobs by canonical URL (apply pages and Greenhouse host variants count as the same posting), and skips the same role at the same company when a second source finds it
 - **Telegram notifications** — Get instant alerts on your phone, plus a daily heartbeat and failure alerts (sent once, not every run)
@@ -90,8 +91,9 @@ Credits per Google search = `#keywords × #site groups` (+1 for each extra page)
 - `ignore_companies` — companies never alerted on from any source and never added to the board watchlist (e.g. the aggregator `Jobgether`, which reposts other companies' jobs). Matched on the company name or the name in the job link, ignoring case, punctuation and Inc/Ltd/GmbH-style suffixes.
 - `job_boards` — direct checks of company boards: `max_job_age_days` (only alert on jobs first posted within this window, so a newly watched company's long-open roles don't arrive as "new"), `remove_after_failures`, `max_companies`, the weekly `discovery_*` search that grows the watchlist, and `companies` to always watch (e.g. `"greenhouse:stripe"`, `"lever:palantir"`, `"ashby:ramp"`, `"recruitee:bunq"`). The watchlist itself is saved alongside the seen jobs in the Actions cache. These jobs follow the same region rules as Google results.
 - `startup_jobs` — the Startup Jobs source: `search_terms` (one API search each, over job titles and company names), `lookback_days` (keep above 1 day plus the schedule interval, since scraped listings reach the API ~24h after going live), and paging. Free tier: 20 requests/minute, last 14 days of listings. Per the API terms, alerts link the job title to the startup.jobs page and credit "Startup Jobs".
+- `startupmap` — the StartupMap source (no key): `lookback_days` (job pages posted within this window are opened, once each; going further back than `max_job_age_days` finds more companies to watch), `max_job_age_days` (only these are sent), `max_pages_per_run` and the gap between requests. It reads `sitemap-jobs.xml` and the job pages, both allowed by StartupMap's robots.txt (only `/api` is off-limits), and identifies itself as `job-monitor-bot/1.0`. Job links on Greenhouse/Lever/Ashby/Recruitee add the company to the board watchlist. Same region rules as Google results, plus `exclude_country_codes`. Mobile roles there are few (a handful a month) but European.
 - `location_filter` — an optional remote-only mode (off by default) plus an always-on `exclude_location_terms` list. Any result whose title or snippet contains one of these phrases as whole words (case and punctuation ignored) is dropped: roles located in India, and remote roles restricted to the US/Canada, the Americas/LATAM or APAC (e.g. "Remote (US only)", "must reside in Canada").
-- `location_filter.exclude_country_codes` — drops Startup Jobs results by country (by default South Asia and APAC except Japan/Korea). For Startup Jobs this list alone decides location; the `exclude_location_terms` phrases only apply to Google results, which have no country. Jobs with no country are kept.
+- `location_filter.exclude_country_codes` — drops jobs by country where the source gives one (Startup Jobs, Lever/Recruitee boards, StartupMap; by default South Asia and APAC except Japan/Korea). For Startup Jobs this list alone decides location, so its Americas jobs are kept; the other sources also get the `exclude_location_terms` phrases. Jobs with no country are kept.
 - `title_filter` — only results whose job title contains one of `title_must_include_any` (e.g. `ios`, `react native`, `swift`, and "mobile" only next to a software word like `mobile engineer` / `engineer mobile` / `mobile app`) **and** one of `title_must_also_include_any` (job-type words like `engineer`, `developer`, `lead`, incl. German/French forms), and none of `title_exclude_any` (e.g. the city of Mobile, AL), are sent. Use `[]` to turn any part off.
 - `notifications` — failure alerts (repeated every `alert_repeat_hours` while a problem lasts, plus a "back to normal" message) and the daily heartbeat (first run at or after `heartbeat_hour_utc`).
 - `request` — HTTP timeouts/retries and seen-jobs retention.
@@ -105,9 +107,9 @@ Credits per Google search = `#keywords × #site groups` (+1 for each extra page)
 ## How It Works
 
 1. **Load seen jobs** from `seen_jobs.json`
-2. **Search** — Google via Serper (one `(site:… OR …)` query per keyword per site group, at most every 12h; results on Greenhouse/Lever/Ashby/Recruitee also add their company to the watchlist), a weekly wide discovery search, a direct check of every watched company's job board, then one Startup Jobs API search per `search_terms` entry
+2. **Search** — Google via Serper (one `(site:… OR …)` query per keyword per site group, at most every 12h; results on Greenhouse/Lever/Ashby/Recruitee also add their company to the watchlist), a weekly wide discovery search, StartupMap's job sitemap (opening only new mobile job pages), a direct check of every watched company's job board, then one Startup Jobs API search per `search_terms` entry
 3. **Filter** — drop excluded locations/region restrictions, titles outside the title filter, and (if enabled) non-remote roles
-4. **Deduplicate** by canonical URL, and by company + title across sources (Google results win over Startup Jobs for the same role)
+4. **Deduplicate** by canonical URL, and by company + title across sources (sources that link to the company's own posting win over Startup Jobs for the same role)
 5. **Send Telegram notification** with retries
 6. **Persist seen jobs** only after a successful notification, saved to the GitHub Actions cache (restored on the next run)
 
