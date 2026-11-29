@@ -30,7 +30,8 @@ job_boards:
   #   "lever:palantir"      (jobs.lever.co/palantir; jobs.eu.lever.co → "lever-eu:<name>")
   #   "ashby:ramp"          (jobs.ashbyhq.com/ramp)
   #   "recruitee:bunq"      (bunq.recruitee.com)
-  companies: []
+  companies:
+    - "greenhouse:ebury"     # Ebury (job-boards.eu.greenhouse.io/ebury)
 
 # Companies to ignore everywhere: never alerted on (Google results, company boards, Startup
 # Jobs) and never added to the board watchlist. Use for aggregators that repost other
