@@ -66,23 +66,18 @@ startup_jobs:
   min_seconds_between_requests: 3.1
 
 # StartupMap (https://startupmap.one/jobs) — jobs at European startups, collected daily from
-# the companies' own career pages. No API key. The bot reads the public job sitemap (every
-# live job's link and posting date; robots.txt allows it, only /api is off-limits), keeps
-# the links whose words pass the title filter below (".../job/senior-ios-engineer-plum-…")
-# and opens each of those job pages once. Alerts link to the company's own posting, and a
-# Greenhouse/Lever/Ashby/Recruitee link also adds the company to the job_boards watchlist.
-# Location: the same exclude phrases as Google results, plus exclude_country_codes when the
-# page gives a country. Mobile roles are rare there (a few a month), but they're EU/UK ones.
+# the companies' own career pages. No API key. The bot reads only StartupMap's sitemaps
+# (robots.txt allows them; /api is off-limits and not used): the job sitemap gives every
+# live job's link and posting date, and the link spells the role title and company
+# (".../job/senior-ios-engineer-plum-…"). Its job pages sit behind a Cloudflare challenge
+# when fetched from GitHub's servers, so alerts show the title and company from the link
+# and link to the StartupMap page (location, salary and the apply link are there). Link
+# words go through the title filter and the exclude phrases below. Mobile roles there are
+# few (a handful a month), but European.
 startupmap:
   enabled: true
-  # Open the pages of mobile jobs posted within this many days (each only once). Going back
-  # further than max_job_age_days finds more companies to watch.
-  lookback_days: 90
-  # ...but only send jobs posted within this many days (same as job_boards).
+  # Only send jobs posted within this many days (the sitemap's date for each job).
   max_job_age_days: 7
-  # At most this many job pages per run, newest first; the rest wait for the next run.
-  max_pages_per_run: 30
-  min_seconds_between_requests: 1.0
 
 # Location filtering for final alert eligibility.
 # remote/onsite/hybrid filtering is DISABLED (mode "off") — every matching result is sent;
@@ -218,8 +213,8 @@ location_filter:
     - "must be based in australia"
     - "anz only"
     - "new zealand only"
-  # Drop jobs by country code (ISO 3166-1 alpha-2) for sources that give one — Startup Jobs,
-  # Lever/Recruitee boards and StartupMap. For Startup Jobs this list ALONE decides location
+  # Drop jobs by country code (ISO 3166-1 alpha-2) for sources that give one — Startup Jobs
+  # and Lever/Recruitee boards. For Startup Jobs this list ALONE decides location
   # (the phrase list above isn't applied), so its Americas, Europe, Africa, Middle East, Japan
   # and Korea jobs are allowed. Jobs with no country (often worldwide remote) are kept.
   exclude_country_codes:

@@ -611,22 +611,28 @@ async def fetch_board_postings(key: str) -> tuple[Optional[list[dict]], str]:
 
 
 # ============= STARTUPMAP HELPERS (startupmap.one) =============
-STARTUPMAP_SITEMAP_URL = 'https://startupmap.one/sitemap-jobs.xml'
+# Every live job's link and posting date.
+STARTUPMAP_JOBS_SITEMAP_URL = 'https://startupmap.one/sitemap-jobs.xml'
+# Lists every startup's page (/startup/<name>_<country>), which gives the company names that
+# end the job links.
+STARTUPMAP_SITEMAP_URL = 'https://startupmap.one/sitemap.xml'
 # The bot says what it is here. StartupMap's robots.txt welcomes crawlers, but its Cloudflare
 # setup answers 403 to requests that claim to be Chrome without being one (the default UA).
 STARTUPMAP_HEADERS = {
     'User-Agent': 'job-monitor-bot/1.0',
-    'Accept': 'text/html,application/xml;q=0.9,*/*;q=0.8',
+    'Accept': 'application/xml,text/xml;q=0.9,*/*;q=0.8',
 }
 _SITEMAP_URL_RE = re.compile(
     r'<url>\s*<loc>\s*([^<\s]+)\s*</loc>(?:\s*<lastmod>\s*([^<\s]*)\s*</lastmod>)?',
     re.IGNORECASE,
 )
 _STARTUPMAP_JOB_PATH_RE = re.compile(r'^/job/([a-z0-9]+(?:-[a-z0-9]+)*)/?$', re.IGNORECASE)
-_LD_JSON_RE = re.compile(
-    r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
-    re.IGNORECASE | re.DOTALL,
-)
+_STARTUPMAP_STARTUP_PATH_RE = re.compile(r'^/startup/([a-z0-9]+(?:_[a-z0-9]+)*)/?$', re.IGNORECASE)
+_TITLE_WORD_CASE = {
+    'ios': 'iOS', 'swiftui': 'SwiftUI', 'ai': 'AI', 'ml': 'ML', 'ui': 'UI', 'ux': 'UX',
+    'qa': 'QA', 'api': 'API', 'sdk': 'SDK', 'sre': 'SRE', 'cto': 'CTO', 'vp': 'VP',
+    'uk': 'UK', 'us': 'US', 'eu': 'EU', 'emea': 'EMEA',
+}
 
 
 def parse_sitemap(xml_text: str) -> list[tuple[str, str]]:
@@ -644,102 +650,39 @@ def startupmap_slug_words(url: str) -> str:
     match = _STARTUPMAP_JOB_PATH_RE.match(urlsplit(url or '').path)
     if not match:
         return ''
-    words = match.group(1).split('-')
+    words = match.group(1).lower().split('-')
     return ' '.join(words[:-1] if len(words) > 1 else words)  # last word is the job's code
 
 
-def _embedded_json(page: str, element_id: str) -> Any:
-    """Parsed JSON of <script id="element_id"> in a page, or None."""
-    match = re.search(
-        r'<script[^>]*\bid=["\']' + re.escape(element_id) + r'["\'][^>]*>(.*?)</script>',
-        page or '', re.IGNORECASE | re.DOTALL,
-    )
-    if not match:
-        return None
-    try:
-        return json.loads(match.group(1))
-    except ValueError:
-        return None
-
-
-def _ld_job_posting(page: str) -> dict:
-    """The page's schema.org JobPosting (JSON-LD), or {}."""
-    for match in _LD_JSON_RE.finditer(page or ''):
-        try:
-            data = json.loads(match.group(1))
-        except ValueError:
+def startupmap_company_names(startup_urls: list[str]) -> set[str]:
+    """Company names as they end StartupMap job links, from its startup page links:
+    /startup/avelios_medical_de → "avelios medical" (the country code dropped)."""
+    names = set()
+    for url in startup_urls:
+        match = _STARTUPMAP_STARTUP_PATH_RE.match(urlsplit(url or '').path)
+        if not match:
             continue
-        if isinstance(data, dict):
-            items = data.get('@graph') if isinstance(data.get('@graph'), list) else [data]
-        else:
-            items = data if isinstance(data, list) else []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            kind = item.get('@type')
-            if kind == 'JobPosting' or (isinstance(kind, list) and 'JobPosting' in kind):
-                return item
-    return {}
+        parts = match.group(1).lower().split('_')
+        if len(parts) > 1 and len(parts[-1]) == 2:
+            parts = parts[:-1]
+        names.add(' '.join(parts))
+    return names
 
 
-def _ld_salary(posting: dict) -> str:
-    salary = posting.get('baseSalary')
-    if not isinstance(salary, dict):
-        return ''
-    value = salary.get('value')
-    if isinstance(value, dict):
-        low, high, unit = value.get('minValue', value.get('value')), value.get('maxValue'), value.get('unitText')
-    else:
-        low, high, unit = value, None, None
-    return _format_salary(low, high, salary.get('currency'), str(unit or '').lower())
+def split_startupmap_words(words: str, company_names: set[str]) -> tuple[str, str]:
+    """Split a job link's words into (title, company) at the longest known company name that
+    ends them: ("senior ios engineer plum", {"plum"}) → ("senior ios engineer", "plum").
+    The company is '' when none matches (it then stays at the end of the title)."""
+    parts = words.split()
+    for n in range(min(len(parts) - 1, 8), 0, -1):  # keep at least one title word
+        if ' '.join(parts[-n:]) in company_names:
+            return ' '.join(parts[:-n]), ' '.join(parts[-n:])
+    return words, ''
 
 
-def _as_dict(value: Any) -> dict:
-    return value if isinstance(value, dict) else {}
-
-
-def parse_startupmap_job(page: str) -> Optional[dict]:
-    """The fields of a StartupMap job page, from the page's own job record (its "__job__"
-    script) and its schema.org JobPosting. None if it has neither (e.g. the layout changed)."""
-    record = _as_dict(_embedded_json(page, '__job__'))
-    job = _as_dict(record.get('job'))
-    posting = _ld_job_posting(page)
-    title = ' '.join(str(job.get('job_title') or posting.get('title') or '').split())
-    if not title:
-        return None
-
-    company = str(_as_dict(posting.get('hiringOrganization')).get('name') or '').strip()
-    if not company:
-        company = str(_as_dict(_as_dict(_embedded_json(page, '__startup__')).get('startup')).get('name') or '').strip()
-    location = posting.get('jobLocation')
-    if isinstance(location, list):
-        location = location[0] if location else {}
-    address = _as_dict(_as_dict(location).get('address'))
-    country_code = str(address.get('addressCountry') or '').strip().upper()
-    applicants = posting.get('applicantLocationRequirements')
-    applicants = applicants if isinstance(applicants, list) else [applicants]
-    apply_url = str(job.get('apply_url') or '').strip()
-    facts = _as_dict(_as_dict(record.get('text')).get('facts'))
-    workplace = _workplace_label(job.get('workplace_type')) or (
-        'Remote' if posting.get('jobLocationType') == 'TELECOMMUTE' else ''
-    )
-    return {
-        'title': title,
-        'company': company,
-        'apply_url': apply_url if apply_url.lower().startswith(('https://', 'http://')) else '',
-        'place': str(job.get('location_display') or job.get('job_location') or address.get('addressLocality') or '').strip(),
-        'country': str(job.get('job_country') or '').strip(),
-        'country_code': country_code if re.fullmatch(r'[A-Z]{2}', country_code) else '',
-        # Countries a remote job is open to, e.g. ["Poland", "United Kingdom"].
-        'applicant_countries': [
-            str(a['name']).strip() for a in applicants if isinstance(a, dict) and a.get('name')
-        ],
-        'workplace': workplace,
-        'posted_at': parse_posted_at(job.get('posted_at') or posting.get('datePosted')),
-        'closed': bool(record.get('closed')) or job.get('visible') is False,
-        'visa_sponsorship': facts.get('visa') is True,
-        'salary': _ld_salary(posting),
-    }
+def prettify_slug_words(words: str) -> str:
+    """"senior ios engineer" → "Senior iOS Engineer"."""
+    return ' '.join(_TITLE_WORD_CASE.get(w, w.capitalize()) for w in words.split())
 
 
 # ============= SCRAPER HEALTH TRACKING =============
@@ -1104,10 +1047,6 @@ class JobSiteScraper:
             'startupjobs_last_error': '',
             'startupmap_sitemap_jobs': 0,
             'startupmap_candidates': 0,
-            'startupmap_pages': 0,
-            'startupmap_page_errors': 0,
-            'startupmap_too_old': 0,
-            'startupmap_deferred': 0,
             'startupmap_last_error': '',
         }
 
@@ -1323,10 +1262,6 @@ class JobSiteScraper:
             f"  startupjobs_last_error={self.metrics['startupjobs_last_error'] or 'none'}\n"
             f"  startupmap_sitemap_jobs={self.metrics['startupmap_sitemap_jobs']}\n"
             f"  startupmap_candidates={self.metrics['startupmap_candidates']}\n"
-            f"  startupmap_pages={self.metrics['startupmap_pages']}\n"
-            f"  startupmap_page_errors={self.metrics['startupmap_page_errors']}\n"
-            f"  startupmap_too_old={self.metrics['startupmap_too_old']}\n"
-            f"  startupmap_deferred={self.metrics['startupmap_deferred']}\n"
             f"  startupmap_last_error={self.metrics['startupmap_last_error'] or 'none'}"
         )
 
@@ -1968,39 +1903,26 @@ class JobSiteScraper:
     # ============= STARTUPMAP (startupmap.one, no key) =============
     async def scrape_startupmap(self) -> list[dict]:
         """New mobile roles at European startups from StartupMap, which collects them daily
-        from the companies' own career pages.
+        from the companies' own career pages. No key needed.
 
-        Reads the public job sitemap (every live job's link and posting date, newest first),
-        keeps the links posted within `lookback_days` whose words pass the title filter
-        (".../job/senior-ios-engineer-plum-…"), and opens each of those job pages once. A page
-        gives the title, company, location, posting date and the company's own apply link:
-        the alert links there, and a Greenhouse/Lever/Ashby/Recruitee link also adds the
-        company to the watchlist. Only jobs posted within `max_job_age_days` are sent.
-        StartupMap's robots.txt allows the sitemap and job pages (only /api is off-limits).
+        Reads only its sitemaps, which robots.txt allows: the job sitemap gives every live
+        job's link and posting date, and each link spells the role title and the company
+        (".../job/senior-ios-engineer-plum-34nrjb6ezu"); the startup links in the main sitemap
+        give the company names, to split the two. The job pages themselves aren't read: from
+        GitHub's servers they sit behind a Cloudflare challenge. So alerts show the title and
+        company from the link (without punctuation) and link to the StartupMap page, which
+        has the location, salary and the company's own apply link.
         """
         jobs: list[dict] = []
         site_name = "StartupMap"
         cfg = STARTUPMAP_CONFIG
         if not cfg.get('enabled', False):
             return jobs
-
-        lookback_days = max(1, int(cfg.get('lookback_days', 90)))
-        max_age_seconds = float(cfg.get('max_job_age_days', 7)) * 86400
-        max_pages = max(1, int(cfg.get('max_pages_per_run', 30)))
-        min_gap = max(0.0, float(cfg.get('min_seconds_between_requests', 1.0)))
-        now = time.time()
-
-        # Job pages already opened and not sent: {url: when}. Kept while inside the lookback.
-        checked = self.state.get('startupmap_checked')
-        checked = {
-            url: ts for url, ts in (checked.items() if isinstance(checked, dict) else [])
-            if isinstance(ts, (int, float)) and now - ts < (lookback_days + 2) * 86400
-        }
-        self.state['startupmap_checked'] = checked
+        max_age_days = max(1, int(cfg.get('max_job_age_days', 7)))
 
         error_state: dict[str, Any] = {}
         xml_text = await http_client.get_text(
-            str(cfg.get('sitemap_url') or STARTUPMAP_SITEMAP_URL), headers=STARTUPMAP_HEADERS,
+            STARTUPMAP_JOBS_SITEMAP_URL, headers=STARTUPMAP_HEADERS,
             max_retries_override=2, error_state=error_state,
         )
         entries = parse_sitemap(xml_text) if xml_text else []
@@ -2018,111 +1940,44 @@ class JobSiteScraper:
             return jobs
         self.metrics['startupmap_sitemap_jobs'] = len(entries)
 
-        since = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime('%Y-%m-%d')
+        # lastmod is the job's posting date.
+        since = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime('%Y-%m-%d')
         candidates = []
         for url, lastmod in entries:
-            if lastmod and lastmod < since:
+            if not lastmod or lastmod < since:
                 continue
             words = startupmap_slug_words(url)
-            if not words or not self.title_passes_filter(words):
-                continue
-            if url in checked or not self.is_new_job(self.generate_job_id(url)):
-                continue
-            candidates.append(url)
+            if words and self.title_passes_filter(words):
+                candidates.append((url, words))
         self.metrics['startupmap_candidates'] = len(candidates)
-        if len(candidates) > max_pages:
-            self.metrics['startupmap_deferred'] = len(candidates) - max_pages
-            logger.info(f"{site_name}: {len(candidates) - max_pages} job pages left for the next run")
 
-        opened = 0
-        for index, url in enumerate(candidates[:max_pages]):
-            if index:
-                await asyncio.sleep(min_gap)
-            page_state: dict[str, Any] = {}
-            page = await http_client.get_text(
-                url, headers=STARTUPMAP_HEADERS, max_retries_override=2,
-                fail_fast_on_rate_limit=True, error_state=page_state,
+        company_names: set[str] = set()
+        if candidates:
+            startups_xml = await http_client.get_text(
+                STARTUPMAP_SITEMAP_URL, headers=STARTUPMAP_HEADERS, max_retries_override=2,
             )
-            self.metrics['startupmap_pages'] += 1
-            if not page:
-                status = page_state.get('status')
-                if status in (404, 410):  # taken down since the sitemap was built
-                    checked[url] = now
-                    opened += 1
-                    continue
-                self.metrics['startupmap_page_errors'] += 1
-                self.metrics['startupmap_last_error'] = (
-                    f"job page HTTP {status}" if status and status != 200
-                    else f"job page: {page_state.get('last_error') or 'no data'}"
-                )
-                if page_state.get('rate_limited'):
-                    logger.warning(f"{site_name}: Rate limited; the rest wait for the next run")
-                    break
-                continue
-            info = parse_startupmap_job(page)
-            if info is None:
-                self.metrics['startupmap_page_errors'] += 1
-                self.metrics['startupmap_last_error'] = "no job data on the job page (layout changed?)"
-                logger.warning(f"{site_name}: No job data found on {url}")
-                continue
-            opened += 1
+            company_names = startupmap_company_names([u for u, _ in parse_sitemap(startups_xml or '')])
+            if not company_names:
+                logger.warning(f"{site_name}: Couldn't read the startup list; companies stay in the titles")
 
-            if info['apply_url'] and self.title_passes_filter(info['title']):
-                self.watch_company_from_url(info['apply_url'], via=site_name)
-            if info['closed']:
-                checked[url] = now
-                continue
-            if info['posted_at'] and now - info['posted_at'] > max_age_seconds:
-                self.metrics['startupmap_too_old'] += 1
-                checked[url] = now
-                logger.info(f"{site_name}: Older than {max_age_seconds / 86400:g} days: {info['title'][:100]}")
-                continue
-            sent_before = len(jobs)
-            self._consider_job(self._startupmap_job(info, url), site_name, jobs)
-            if len(jobs) == sent_before:
-                # Filtered out: no need to open it again. Sent jobs are remembered as seen
-                # once the Telegram message goes out (so a failed send is retried).
-                checked[url] = now
+        for url, words in candidates:
+            title_words, company_words = split_startupmap_words(words, company_names)
+            self._consider_job({
+                'title': prettify_slug_words(title_words),
+                'company': prettify_slug_words(company_words),
+                'url': url,
+                'source': 'StartupMap',
+                'description': '',
+                # A city or "us remote" in the link still hits the exclude phrases.
+                'url_text': words,
+            }, site_name, jobs)
 
-        attempted = min(len(candidates), max_pages)
-        if attempted and not opened:
-            health_tracker.record_failure(site_name, self.metrics['startupmap_last_error'] or 'no job pages could be read')
-        else:
-            health_tracker.record_success(site_name, len(jobs))
+        health_tracker.record_success(site_name, len(jobs))
         logger.info(
-            f"{site_name}: Found {len(jobs)} new jobs; opened {opened}/{attempted} job pages "
-            f"({len(candidates)} new mobile links among {len(entries)} jobs)"
+            f"{site_name}: Found {len(jobs)} new jobs ({len(candidates)} mobile roles posted in the "
+            f"last {max_age_days} days among {len(entries)} jobs)"
         )
         return jobs
-
-    @staticmethod
-    def _startupmap_job(info: dict, page_url: str) -> dict:
-        """Our job dict from parse_startupmap_job() output."""
-        workplace = info['workplace']
-        place = info['place'] if info['place'].lower() != 'remote' else ''
-        if workplace == 'Remote' and info['applicant_countries']:
-            where = list(info['applicant_countries'])
-        else:
-            where = [p for p in (place, info['country']) if p]
-        shown = ', '.join(where[:4]) + (f" +{len(where) - 4}" if len(where) > 4 else '')
-        hint = _location_hint(workplace, shown)
-        if info['visa_sponsorship']:
-            hint = f"{hint} · visa sponsorship" if hint else "Visa sponsorship"
-        return {
-            'title': info['title'],
-            'company': info['company'],
-            # Link to the company's own posting; dedup on the StartupMap page.
-            'url': normalize_job_url(info['apply_url']) if info['apply_url'] else page_url,
-            'dedup_url': page_url,
-            'source': 'StartupMap',
-            'description': '',
-            # Workplace right before the countries, so "Remote United States" and the like
-            # match the exclude phrases (StartupMap gets the same region rules as Google).
-            'location_text': ' '.join(p for p in (workplace, info['country'], *where) if p),
-            'location_hint': hint,
-            'country_code': info['country_code'],
-            'salary': info['salary'],
-        }
 
 # ============= TELEGRAM NOTIFICATION =============
 async def _deliver_telegram_message(session, url: str, payload: dict) -> bool:
@@ -2486,12 +2341,11 @@ async def main(dry_run: bool = False) -> list[str]:
     try:
         start_time = datetime.now()
         # Sources that link to the company's own posting go first: when the same role also
-        # comes from Startup Jobs, that link wins. StartupMap runs before the board check so
-        # companies it adds to the watchlist are checked in the same run.
+        # comes from StartupMap or Startup Jobs, that link wins.
         new_jobs = await scraper.scrape_serper_search()
         await scraper.discover_board_companies()
-        new_jobs += await scraper.scrape_startupmap()
         new_jobs += await scraper.poll_job_boards()
+        new_jobs += await scraper.scrape_startupmap()
         new_jobs += await scraper.scrape_startup_jobs()
         elapsed = (datetime.now() - start_time).total_seconds()
 
