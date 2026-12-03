@@ -120,6 +120,11 @@ GREENHOUSE_HOST_ALIASES = {
     'job-boards.eu.greenhouse.io': 'boards.eu.greenhouse.io',
 }
 
+# Google also returns job *search* pages ("75 iOS Developer Jobs Hiring Now in Vaughan, ON",
+# "React Native jobs in Toronto"): a single posting's title doesn't say "jobs".
+# (".jobs" in a site name, as in "Landing.jobs", doesn't count.)
+LISTING_PAGE_TITLE_RE = re.compile(r'(?<!\.)\b(?:jobs|vacancies|hiring now)\b', re.IGNORECASE)
+
 WELLFOUND_JOB_PATH_RE = re.compile(r'^/(?:company/[^/]+/)?jobs/(\d+)(?:[-/].*)?$', re.IGNORECASE)
 
 # "Apply" sub-pages are the same posting as the job page itself.
@@ -1538,6 +1543,7 @@ class JobSiteScraper:
             'startupjobs_terms_cut_off': 0,
             'google_skipped_schedule': False,
             'google_queries_saturated': 0,
+            'google_listing_pages': 0,
             'google_extra_pages': 0,
             'boards_watchlist': 0,
             'boards_polled': 0,
@@ -1719,6 +1725,11 @@ class JobSiteScraper:
         if JOB_BOARDS_CONFIG.get('enabled', False) and board_key_from_url(job_url):
             # A Greenhouse/Lever/Ashby/Recruitee job: its company is now on the watchlist, and
             # the board check later in this run reads the job with its full details.
+            return
+        if LISTING_PAGE_TITLE_RE.search(raw_title):
+            self.metrics['google_listing_pages'] += 1
+            self.queue_job_id(self.generate_job_id(job_url))
+            logger.info(f"{site_name}: Skipped (a job search page, not a posting): {raw_title[:100]}")
             return
         title, location = split_location_suffix(raw_title)
         title, company = split_title_and_company(title, job_url)

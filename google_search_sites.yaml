@@ -130,32 +130,32 @@ sites:
 
   # ===== Groups 3–5: big and regional job boards (US, UK, UAE/Dubai, Europe) =====
   # Most roles on these are on-site, so they're searched with the keyword under
-  # group_keywords below, which also asks for "visa sponsorship", relocation or remote on
-  # the page. Max 8 sites per group (the keyword is 16 words). LinkedIn, Indeed, Glassdoor,
-  # Bayt, GulfTalent, Naukrigulf, foundit and dubizzle pages can't be read by the bot, so
-  # their roles are judged on the Google snippet.
+  # group_keywords below, which also asks for "visa sponsorship", "visa support" or
+  # relocation on the page (remote roles come from the remote boards in sites_config.yaml).
+  # Max 8 sites per group (the keyword is 17 words). Where a board's single postings have
+  # their own path, only that path is searched, so its job *search* pages ("iOS jobs in
+  # London") don't use up the results; the bot also skips results titled like search pages.
+  # Indeed isn't listed: what Google has of it is almost all search pages. LinkedIn,
+  # Glassdoor, Bayt, GulfTalent, Naukrigulf, foundit and dubizzle pages can't be read by the
+  # bot, so their roles are judged on the Google snippet.
   # --- Group 3: big boards (worldwide / US) ---
-  - domain: "linkedin.com/jobs"
+  - domain: "linkedin.com/jobs/view"
     name: "LinkedIn"
     group: 3
 
-  - domain: "indeed.com"
-    name: "Indeed"
-    group: 3
-
-  - domain: "glassdoor.com"
+  - domain: "glassdoor.com/job-listing"
     name: "Glassdoor"
     group: 3
 
-  - domain: "glassdoor.co.uk"
+  - domain: "glassdoor.co.uk/job-listing"
     name: "Glassdoor"
     group: 3
 
-  - domain: "dice.com"
+  - domain: "dice.com/job-detail"
     name: "Dice"
     group: 3
 
-  - domain: "builtin.com"
+  - domain: "builtin.com/job"
     name: "Built In"
     group: 3
 
@@ -176,7 +176,7 @@ sites:
     name: "Totaljobs"
     group: 4
 
-  - domain: "cv-library.co.uk"
+  - domain: "cv-library.co.uk/job"
     name: "CV-Library"
     group: 4
 
@@ -235,10 +235,10 @@ sites:
 
 # Keywords for specific site groups, used instead of the keywords list above. One keyword =
 # one query (1 credit) per search for that group. This one asks Google for mobile roles whose
-# page mentions visa sponsorship, relocation or remote work; the bot then checks what the
-# page (or snippet) actually says.
+# page mentions visa sponsorship or relocation; the bot then checks what the page (or
+# snippet) actually says.
 group_keywords:
   3: &regional_keyword
-    - '("iOS" OR "React Native" OR "Mobile Developer" OR "Mobile Engineer") ("visa sponsorship" OR relocation OR remote)'
+    - '("iOS" OR "React Native" OR "Mobile Developer" OR "Mobile Engineer") ("visa sponsorship" OR "visa support" OR relocation)'
   4: *regional_keyword
   5: *regional_keyword

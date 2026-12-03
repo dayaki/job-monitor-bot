@@ -133,7 +133,7 @@ hn_whos_hiring:
 #     sentence that mentions it.
 #     To decide, the bot reads each new mobile role's full posting: from the board's public
 #     API (Greenhouse, Lever, Ashby, Recruitee, SmartRecruiters, Workable), the feed itself, or
-#     the job page when its robots.txt allows. Some sites can't be read (LinkedIn, Indeed,
+#     the job page when its robots.txt allows. Some sites can't be read (LinkedIn,
 #     Glassdoor, Bayt, GulfTalent, Wellfound…): those roles are judged on their title and
 #     Google snippet only. Roles found not to qualify are remembered for 14 days
 #     (request → screened_ttl_days) so their postings aren't read again every run.
