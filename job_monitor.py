@@ -1,6 +1,7 @@
 """
 Job Monitor Bot - checks companies' job boards, searches Google (via Serper.dev), and reads
-StartupMap and the Startup Jobs API for new job postings, then sends Telegram notifications.
+remote job boards, Arbeitnow, Hacker News "Who is hiring?", StartupMap and the Startup Jobs API
+for new mobile roles, keeps the remote and visa-sponsorship ones, and sends them to Telegram.
 Features: async search, retry logic, YAML config, structured logging, heartbeat alerts
 """
 
@@ -17,10 +18,13 @@ import re
 import sys
 import time
 import unicodedata
+import urllib.robotparser
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from xml.etree import ElementTree
 
 import yaml
 
@@ -76,6 +80,9 @@ TITLE_FILTER_CONFIG = CONFIG.get('title_filter', {}) or {}
 IGNORE_COMPANIES_CONFIG = CONFIG.get('ignore_companies') or []
 STARTUPJOBS_CONFIG = CONFIG.get('startup_jobs', {}) or {}
 STARTUPMAP_CONFIG = CONFIG.get('startupmap', {}) or {}
+REMOTE_BOARDS_CONFIG = CONFIG.get('remote_boards', {}) or {}
+ARBEITNOW_CONFIG = CONFIG.get('arbeitnow', {}) or {}
+HN_CONFIG = CONFIG.get('hn_whos_hiring', {}) or {}
 JOB_BOARDS_CONFIG = CONFIG.get('job_boards', {}) or {}
 NOTIFICATIONS_CONFIG = CONFIG.get('notifications', {})
 TIMEOUT = REQUEST_CONFIG.get('timeout', 15)
@@ -86,6 +93,7 @@ CONCURRENT_LIMIT = REQUEST_CONFIG.get('concurrent_limit', 10)
 SEEN_JOBS_MAX = REQUEST_CONFIG.get('seen_jobs_max', 5000)
 SEEN_JOBS_TTL_DAYS = REQUEST_CONFIG.get('seen_jobs_ttl_days', 90)
 SEEN_TITLES_TTL_DAYS = REQUEST_CONFIG.get('seen_titles_ttl_days', 30)
+SCREENED_TTL_DAYS = REQUEST_CONFIG.get('screened_ttl_days', 14)
 TELEGRAM_MAX_RETRIES = REQUEST_CONFIG.get('telegram_max_retries', 3)
 TELEGRAM_RETRY_BASE_DELAY = REQUEST_CONFIG.get('telegram_retry_base_delay', 1.0)
 TELEGRAM_RETRY_MAX_DELAY = REQUEST_CONFIG.get('telegram_retry_max_delay', 10.0)
@@ -510,6 +518,8 @@ def _lever_postings(slug: str, data: Any) -> list[dict]:
             'country_code': str(job.get('country') or ''),
             'salary': _format_salary(salary.get('min'), salary.get('max'), salary.get('currency'),
                                      _lever_interval(salary.get('interval'))) if isinstance(salary, dict) else '',
+            'details': _lever_details(job),
+            'workplace': _workplace_key(job.get('workplaceType')),
         })
     return postings
 
@@ -536,6 +546,8 @@ def _ashby_postings(slug: str, data: Any) -> list[dict]:
             'location_text': f"{workplace} {place}",
             'location_hint': _location_hint(workplace, place),
             'salary': str(compensation.get('compensationTierSummary') or '') if isinstance(compensation, dict) else '',
+            'details': str(job.get('descriptionPlain') or ''),
+            'workplace': _workplace_key(job.get('workplaceType')) or ('remote' if job.get('isRemote') else ''),
         })
     return postings
 
@@ -567,6 +579,8 @@ def _recruitee_postings(slug: str, data: Any) -> list[dict]:
             'country_code': str(offer.get('country_code') or ''),
             'salary': _format_salary(salary.get('min'), salary.get('max'), salary.get('currency'),
                                      salary.get('period')) if isinstance(salary, dict) else '',
+            'details': _recruitee_details(offer),
+            'workplace': _recruitee_workplace(offer),
         })
     return postings
 
@@ -683,6 +697,517 @@ def split_startupmap_words(words: str, company_names: set[str]) -> tuple[str, st
 def prettify_slug_words(words: str) -> str:
     """"senior ios engineer" → "Senior iOS Engineer"."""
     return ' '.join(_TITLE_WORD_CASE.get(w, w.capitalize()) for w in words.split())
+
+
+# ============= REMOTE / VISA SCREENING =============
+# With location_filter_mode "remote_or_visa" a role is only sent if it's remote or its posting
+# mentions visa sponsorship or relocation support. The patterns run on normalize_for_match()
+# text: lowercase, no accents, punctuation turned into spaces ("can't" → "can t",
+# "H-1B" → "h 1b", "100%" → "100", "on-site" → "on site").
+def _rx(*patterns: str) -> list[re.Pattern]:
+    return [re.compile(p) for p in patterns]
+
+
+_NEGATION = (
+    r"(?:not|never|unable to|cannot|can not|can t|cant|won t|will not|do not|don t|does not|"
+    r"doesn t|are not able to|is not able to|aren t able to|not able to|not in a position to)"
+)
+# "We can't sponsor visas", "visa sponsorship is not available", "without sponsorship".
+VISA_NO_PATTERNS = _rx(
+    rf"\b{_NEGATION} (?:\w+ ){{0,3}}?sponsor\w*",
+    rf"\b{_NEGATION} (?:\w+ ){{0,2}}?(?:offer|provide|support|assist|help|cover|arrange|pay|fund|"
+    r"facilitate)\w* (?:\w+ ){0,2}?(?:visa|visas|relocation|work permits?|immigration)\b",
+    r"\bno (?:visa |immigration )?(?:sponsorship|sponsorships|visa support|relocation)\b",
+    r"\bno visas?\b(?! (?:required|needed|necessary))",
+    r"\b(?:visa|visas|visa sponsorship|sponsorship|relocation|visa support)(?: (?:is|are))?"
+    r"(?: (?:available|offered|provided|possible|supported))? (?:not|unavailable|no|none)\b",
+    r"\bwithout (?:\w+ ){0,3}?sponsorship\b",
+    r"\b(?:own|transferable) (?:visa|visas|sponsorship|work permit)\b",
+)
+_WORK_RIGHT = (
+    r"(?:right to work|rights to work|work authori[sz]ation|work permit|work visa|authori[sz]ed to work|"
+    r"eligible to work|entitled to work|permitted to work|allowed to work|legally (?:able|allowed|"
+    r"authori[sz]ed|eligible|entitled|permitted) to work|able to legally work|legally work)"
+)
+_NOT_A_PLACE = (
+    r"(?!(?:your|their|his|her|any|one|a|an|which|where|country|countries|our|all|this|that|"
+    r"order|the country|the countries|the location|the region)\b)"
+)
+# Roles that need the right to work (or residence) somewhere already. The captured words name
+# the place, which is checked against location_filter → you_can_work_in.
+WORK_RIGHTS_PATTERNS = _rx(
+    rf"\b(?:must|need|needs|needed|required|requires|require|requirement|only|already|should|"
+    rf"eligibility|valid|existing|current|full|unrestricted|permanent|hold|holds|possess)\b"
+    rf"(?: \w+){{0,6}}? {_WORK_RIGHT}(?: \w+){{0,2}}? (?:in|for|within) (?:the )?{_NOT_A_PLACE}(\w+(?: \w+)?)",
+    rf"\b(?:must|need to|needs to|required to|should) (?:\w+ ){{0,2}}?(?:based|located|living|residing|"
+    rf"reside|resident|live|residents?) (?:in|within) (?:the )?{_NOT_A_PLACE}(\w+(?: \w+)?)",
+    r"\b(us|u s|uk|eu|eea|uae|german|british|american|canadian|swiss|dutch|irish|european) "
+    r"(?:citizens?|citizenship|nationals?|passport holders?|residents?) only\b",
+    r"\b(?:existing|unrestricted|full|permanent) (?:\w+ ){0,2}?(?:right to work|work authori[sz]ation|"
+    r"work rights)(?: (?:in|for) (?:the )?(\w+(?: \w+)?))?",
+)
+# "We sponsor visas", "visa sponsorship available", "Blue Card", "immigration support".
+VISA_YES_PATTERNS = _rx(
+    r"\bvisa (?:sponsorship|sponsor|sponsoring|sponsored|support|assistance|help|processing|application|"
+    r"costs|fees|transfer|relocation|provided|included|covered|benefits?|and relocation|package)\b",
+    r"\bsponsor\w* (?:\w+ ){0,3}?(?:visa|visas|work permits?|blue card|employment pass|h ?1 ?b|"
+    r"skilled worker|tier 2|immigration)\b",
+    r"\b(?:visa|visas|work permits?|blue card|h ?1 ?b) (?:\w+ ){0,3}?(?:sponsor|sponsored|sponsorship|sponsoring)\b",
+    r"\bsponsorship (?:is |are )?(?:available|provided|offered|possible|supported|considered|on offer)\b",
+    r"\b(?:open to|welcome|welcomes|welcoming|consider|considers|considering|accept|accepts|accepting) "
+    r"(?:\w+ ){0,3}?(?:require|requires|requiring|need|needs|needing) (?:\w+ ){0,2}?(?:sponsorship|visa|"
+    r"visas|work permits?)\b",
+    r"\b(?:immigration|visa) (?:support|assistance|lawyers?|attorneys?|counsel|services|costs|fees|help|"
+    r"process(?:ing)?)\b",
+    r"\b(?:blue card|skilled worker visa|global talent visa|highly skilled migrant|kennismigrant|"
+    r"critical skills employment permit|employment pass|o 1 visa)\b",
+)
+# "Relocation package", "we help you relocate", "relocation to Berlin is supported".
+RELOCATION_PATTERNS = _rx(
+    r"\brelocation (?:package|packages|support|assistance|bonus|allowance|budget|help|stipend|costs|"
+    r"expenses|benefits?|provided|offered|available|paid|covered|reimbursement|services|aid|"
+    r"is provided|is offered|is available|is supported|is possible)\b",
+    r"\b(?:offer|offers|offering|provide|provides|providing|cover|covers|covering|pay|pays|paid|full|"
+    r"generous|comprehensive|including|includes|plus|support|supports|supporting|assist|assists|"
+    r"assisting|help|helps|helping) (?:\w+ ){0,2}?(?:relocation|relocating|relocate)\b",
+    r"\brelocat\w* (?:to|in) (?:\w+ ){0,2}?(?:is |are )?(?:possible|supported|offered|provided|"
+    r"available|welcome|paid|covered)\b",
+)
+NOT_REMOTE_PATTERNS = _rx(
+    r"\b(?:not|no|non) (?:a |an )?(?:fully |100 )?remote\b",
+    r"\bremote (?:work |working )?(?:is )?(?:not|isn t) (?:possible|available|offered|an option|supported)\b",
+    r"\bnot (?:open to|offering|available as|eligible for) remote\b",
+)
+# Phrases that make a role remote when they appear in its description (a bare "remote" there
+# is too loose: "remote-friendly office", "2 days remote").
+REMOTE_STRONG_PATTERNS = _rx(
+    r"\b(?:fully|100|100 percent|completely|entirely|totally|permanently) remote\b",
+    r"\bremote (?:only|native|first)\b",
+    r"\b(?:work|working|work remotely|working remotely) from anywhere\b",
+    r"\banywhere in the world\b",
+    r"\b(?:this|the) (?:role|position|job|opportunity) is (?:a )?(?:fully |100 |completely )?remote\b",
+    r"\b(?:fully )?remote (?:role|position|job|opportunity|contract)\b",
+)
+_REMOTE_WORD_RE = re.compile(r"\b(?:remote|remotely|wfh|work from home|anywhere)\b")
+_REMOTE_OPTION_RE = re.compile(
+    r"\b(?:or remote|remote or|remote ok|remote okay|remote possible|remote available|remote options?)\b"
+)
+_HYBRID_RE = re.compile(r"\bhybrid\b")
+_ONSITE_RE = re.compile(r"\b(?:on site|onsite|in office|office based)\b")
+_RELOCATION_WORD_RE = re.compile(r"\brelocat\w*")
+
+
+def _first_match(patterns: list[re.Pattern], text: str) -> Optional[re.Match]:
+    for pattern in patterns:
+        match = pattern.search(text)
+        if match:
+            return match
+    return None
+
+
+def evidence_excerpt(original: str, matched: str, width: int = 70) -> str:
+    """The sentence around a match, from the original text if it can be found there (the
+    match comes from normalized text), e.g. "…we offer visa sponsorship and relocation…"."""
+    words = matched.split()
+    if not words:
+        return ''
+    loose = re.compile(r'\W+'.join(re.escape(w) for w in words), re.IGNORECASE)
+    source = ' '.join((original or '').split())
+    found = loose.search(source)
+    if not found:
+        source = ' '.join(normalize_for_match(original).split())
+        found = loose.search(source)
+        if not found:
+            return matched
+    start, end = max(0, found.start() - width), min(len(source), found.end() + width)
+    # Widen to whole words.
+    while start > 0 and source[start - 1].isalnum():
+        start -= 1
+    while end < len(source) and source[end].isalnum():
+        end += 1
+    return ('…' if start else '') + source[start:end].strip() + ('…' if end < len(source) else '')
+
+
+def html_to_text(markup: str) -> str:
+    """Visible text of an HTML fragment or page (scripts, styles and tags removed). Escaped
+    HTML ("&lt;p&gt;…", as some feeds send it) is unescaped first."""
+    if re.search(r'&lt;/?[a-zA-Z]', markup or ''):
+        markup = html.unescape(markup)
+    text = re.sub(r'(?is)<(script|style|noscript|svg|template)\b.*?</\1\s*>', ' ', markup or '')
+    text = re.sub(r'(?i)<br\s*/?>|</(?:p|div|li|h[1-6]|tr|ul|ol|section|article)\s*>', '\n', text)
+    text = html.unescape(re.sub(r'<[^>]+>', ' ', text))
+    return '\n'.join(' '.join(line.split()) for line in text.splitlines() if line.strip())
+
+
+def job_posting_from_page(page: str) -> Optional[dict]:
+    """The schema.org JobPosting a job page embeds for Google for Jobs (JSON-LD), if any."""
+    for block in re.findall(r'(?is)<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page or ''):
+        try:
+            data = json.loads(html.unescape(block.strip()) if block.strip().startswith('&') else block.strip())
+        except (ValueError, TypeError):
+            continue
+        items = data if isinstance(data, list) else (data.get('@graph') or [data]) if isinstance(data, dict) else []
+        for item in items:
+            if isinstance(item, dict) and 'JobPosting' in str(item.get('@type')):
+                return item
+    return None
+
+
+def screen_job(job: dict, you_can_work_in: list[tuple[str, str]]) -> dict:
+    """Decide whether one role counts as remote or as a visa-sponsorship role.
+
+    Returns {'ok', 'kind' ('visa' | 'relocation' | 'remote' | ''), 'reason', 'evidence',
+    'caveat'}. Visa: the posting (title, location, snippet, full description) mentions visa
+    sponsorship / relocation support, or the source flags it (job['visa_flag']), and doesn't
+    say it can't sponsor. Remote: the board says so (job['workplace']), or the title/location
+    (or Google snippet) says remote without "hybrid", or the description says "fully remote" and
+    the like. A remote role that needs an existing right to work (or residence) somewhere you
+    can't already work is not sent."""
+    title = str(job.get('title') or '')
+    snippet = str(job.get('description') or '')
+    details = str(job.get('details') or '')
+    short_fields = f"{title} \n {job.get('location_text', '')} \n {job.get('location_hint', '')}"
+    original = f"{short_fields} \n {snippet} \n {details}"
+    # "Remote-friendly" usually means an office with some remote days, not a remote role.
+    head = re.sub(r'\bremote friendly\b', ' ', normalize_for_match(f"{short_fields} {snippet}"))
+    body = normalize_for_match(f"{snippet} {details}")
+    everything = normalize_for_match(original)
+
+    def evidence(match: re.Match) -> str:
+        return evidence_excerpt(original, match.group(0))
+
+    no_match = _first_match(VISA_NO_PATTERNS, everything)
+    yes_match = _first_match(VISA_YES_PATTERNS, everything)
+    relocation_match = _first_match(RELOCATION_PATTERNS, everything) or (
+        None if no_match else _RELOCATION_WORD_RE.search(normalize_for_match(title))
+    )
+    rights_match = None
+    for pattern in WORK_RIGHTS_PATTERNS:
+        for match in pattern.finditer(everything):
+            place = next((g for g in match.groups() if g), '') if match.groups() else ''
+            if place and first_matching_phrase(place, you_can_work_in):
+                continue
+            rights_match = match
+            break
+        if rights_match:
+            break
+
+    flag = str(job.get('visa_flag') or '')
+    if no_match:
+        visa, visa_evidence = 'no', evidence(no_match)
+    elif yes_match or flag:
+        visa, visa_evidence = 'visa', (evidence(yes_match) if yes_match else flag)
+    elif rights_match:
+        visa, visa_evidence = 'no', evidence(rights_match)
+    elif relocation_match:
+        visa, visa_evidence = 'relocation', evidence(relocation_match)
+    else:
+        visa, visa_evidence = '', ''
+
+    workplace = str(job.get('workplace') or '')
+    if workplace == 'remote':
+        remote = True
+    elif workplace in ('hybrid', 'onsite'):
+        remote = False
+    elif _first_match(NOT_REMOTE_PATTERNS, head):
+        remote = False
+    elif _REMOTE_WORD_RE.search(head):
+        remote = not _HYBRID_RE.search(head) or bool(_REMOTE_OPTION_RE.search(head))
+    elif _first_match(NOT_REMOTE_PATTERNS, body) or _HYBRID_RE.search(body) or _ONSITE_RE.search(body):
+        remote = False
+    else:
+        remote = bool(_first_match(REMOTE_STRONG_PATTERNS, body))
+
+    if visa in ('visa', 'relocation'):
+        return {'ok': True, 'kind': visa, 'reason': visa, 'evidence': visa_evidence, 'caveat': ''}
+    if remote and not rights_match:
+        caveat = visa_evidence if visa == 'no' else ''
+        return {'ok': True, 'kind': 'remote', 'reason': 'remote', 'evidence': '', 'caveat': caveat}
+    if remote:
+        reason = f'remote, but needs existing work rights ("{visa_evidence}")'
+    elif visa == 'no':
+        reason = f'not remote, says no sponsorship ("{visa_evidence}")'
+    else:
+        where = {'hybrid': 'hybrid', 'onsite': 'on-site'}.get(workplace, 'not remote')
+        reason = f'{where}, no visa sponsorship mentioned'
+    return {'ok': False, 'kind': '', 'reason': reason, 'evidence': visa_evidence, 'caveat': ''}
+
+
+# ============= POSTING DETAILS (full descriptions for screening) =============
+# The bot names itself on requests to the boards added for screening and to job pages.
+BOT_HEADERS = {
+    'User-Agent': 'job-monitor-bot/1.0',
+    'Accept': 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+}
+ROBOTS_AGENT = 'job-monitor-bot'
+# Job sites whose pages the bot doesn't read (robots.txt forbids it, or they answer bots with a
+# challenge): their roles are judged on the title and Google snippet alone.
+SNIPPET_ONLY_HOSTS = (
+    'google.com', 'linkedin.com', 'wellfound.com', 'indeed.com', 'glassdoor.com', 'glassdoor.co.uk',
+    'bayt.com', 'gulftalent.com', 'naukrigulf.com', 'founditgulf.com', 'dubizzle.com',
+    'startup.jobs', 'startupmap.one', 'totaljobs.com', 'cv-library.co.uk', 'myworkdayjobs.com',
+)
+_GREENHOUSE_JOB_RE = re.compile(r'^/([^/]+)/jobs/(\d+)')
+_LEVER_JOB_RE = re.compile(r'^/([^/]+)/([^/?#]+)')
+_ASHBY_JOB_RE = re.compile(r'^/([^/]+)/([^/?#]+)')
+_SMARTRECRUITERS_JOB_RE = re.compile(r'^/([^/]+)/(\d+)')
+_WORKABLE_JOB_RE = re.compile(r'^/([^/]+)/j/([A-Za-z0-9]+)')
+
+
+def _workplace_key(value: Any) -> str:
+    """Board workplace values ("remote", "Hybrid", "on_site", "ON-SITE"…) → remote/hybrid/onsite."""
+    key = re.sub(r'[^a-z]', '', str(value or '').lower())
+    return {'remote': 'remote', 'hybrid': 'hybrid', 'onsite': 'onsite', 'inoffice': 'onsite'}.get(key, '')
+
+
+def _lever_details(job: dict) -> str:
+    parts = [str(job.get('descriptionPlain') or job.get('descriptionBodyPlain') or '')]
+    for item in job.get('lists') or []:
+        if isinstance(item, dict):
+            parts.append(f"{item.get('text') or ''}\n{html_to_text(str(item.get('content') or ''))}")
+    parts.append(str(job.get('additionalPlain') or ''))
+    return '\n'.join(p for p in parts if p.strip())
+
+
+def _recruitee_details(offer: dict) -> str:
+    return html_to_text(f"{offer.get('description') or ''}\n{offer.get('requirements') or ''}")
+
+
+def _recruitee_workplace(offer: dict) -> str:
+    return 'remote' if offer.get('remote') else 'hybrid' if offer.get('hybrid') else (
+        'onsite' if offer.get('on_site') else '')
+
+
+class PostingReader:
+    """Reads the full posting behind a job link, for screening: through the board's public API
+    (Greenhouse, Lever, Ashby, Recruitee, SmartRecruiters, Workable) or, for other sites, the
+    page itself when robots.txt allows it (its embedded JobPosting data, else its text).
+
+    read() returns (text, workplace, location, status). status is 'ok', 'unavailable' (the site
+    isn't read, or the posting is gone or blocked: judge on what we have) or 'failed' (try again
+    next run)."""
+
+    def __init__(self, max_reads: int):
+        self.max_reads = max_reads
+        self.reads = 0
+        self._robots: dict[str, Any] = {}  # origin -> RobotFileParser | True (allow all) | None (unknown)
+        self._boards: dict[str, tuple[Any, Optional[int]]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def read(self, url: str) -> tuple[str, str, str, str]:
+        parts = urlsplit(url or '')
+        host = parts.netloc.lower()
+        if not host or any(_host_is(host, h) for h in SNIPPET_ONLY_HOSTS):
+            return '', '', '', 'unavailable'
+        if self.reads >= self.max_reads:
+            return '', '', '', 'failed'
+        self.reads += 1
+        try:
+            if _host_is(host, 'greenhouse.io'):
+                return await self._greenhouse(parts.path)
+            if _host_is(host, 'lever.co') and host.startswith('jobs.'):
+                return await self._lever(host, parts.path)
+            if host == 'jobs.ashbyhq.com':
+                return await self._ashby(parts.path)
+            if _host_is(host, 'recruitee.com') and host.count('.') == 2:
+                return await self._recruitee(host, parts.path)
+            if host == 'jobs.smartrecruiters.com':
+                return await self._smartrecruiters(parts.path)
+            if host == 'apply.workable.com':
+                return await self._workable(parts.path)
+            return await self._page(url)
+        except Exception as e:  # an odd response must not stop the run
+            logger.warning(f"Screening: couldn't read {redact_url(url)}: {e}")
+            return '', '', '', 'failed'
+
+    @staticmethod
+    def _gone(status: Optional[int]) -> str:
+        return 'unavailable' if status in (401, 403, 404, 410) else 'failed'
+
+    async def _api(self, url: str, params: Optional[dict] = None) -> tuple[Any, Optional[int]]:
+        error_state: dict[str, Any] = {}
+        data = await http_client.get_json(
+            url, params=params, headers=BOT_HEADERS, max_retries_override=2,
+            fail_fast_on_rate_limit=True, error_state=error_state,
+        )
+        return data, error_state.get('status')
+
+    async def _board(self, key: str, url: str, params: Optional[dict] = None) -> tuple[Any, Optional[int]]:
+        """A whole board listing, fetched once per run however many of its jobs are read."""
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            if key not in self._boards:
+                self._boards[key] = await self._api(url, params)
+        return self._boards[key]
+
+    async def _greenhouse(self, path: str) -> tuple[str, str, str, str]:
+        match = _GREENHOUSE_JOB_RE.match(path)
+        if not match:
+            return '', '', '', 'unavailable'
+        data, status = await self._api(
+            f"https://boards-api.greenhouse.io/v1/boards/{match.group(1)}/jobs/{match.group(2)}")
+        if not isinstance(data, dict):
+            return '', '', '', self._gone(status)
+        # Custom fields sometimes answer the question directly ("Visa sponsorship: Yes").
+        meta = '\n'.join(
+            f"{item.get('name')}: {item.get('value')}" for item in data.get('metadata') or []
+            if isinstance(item, dict) and item.get('value') not in (None, '', [])
+        )
+        text = html_to_text(str(data.get('content') or ''))
+        return '\n'.join(p for p in (meta, text) if p), '', '', 'ok'
+
+    async def _lever(self, host: str, path: str) -> tuple[str, str, str, str]:
+        match = _LEVER_JOB_RE.match(path)
+        if not match:
+            return '', '', '', 'unavailable'
+        api = 'api.eu.lever.co' if host == 'jobs.eu.lever.co' else 'api.lever.co'
+        data, status = await self._api(f"https://{api}/v0/postings/{match.group(1)}/{match.group(2)}")
+        if not isinstance(data, dict):
+            return '', '', '', self._gone(status)
+        place = str((data.get('categories') or {}).get('location') or '')
+        return _lever_details(data), _workplace_key(data.get('workplaceType')), place, 'ok'
+
+    async def _ashby(self, path: str) -> tuple[str, str, str, str]:
+        match = _ASHBY_JOB_RE.match(path)
+        if not match:
+            return '', '', '', 'unavailable'
+        slug, job_id = match.group(1), match.group(2).lower()
+        data, status = await self._board(f"ashby:{slug}", f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+        if not isinstance(data, dict):
+            return '', '', '', self._gone(status)
+        for job in data.get('jobs') or []:
+            if isinstance(job, dict) and (str(job.get('id') or '').lower() == job_id
+                                          or job_id in str(job.get('jobUrl') or '').lower()):
+                workplace = _workplace_key(job.get('workplaceType')) or ('remote' if job.get('isRemote') else '')
+                return str(job.get('descriptionPlain') or ''), workplace, str(job.get('location') or ''), 'ok'
+        return '', '', '', 'unavailable'  # no longer listed
+
+    async def _recruitee(self, host: str, path: str) -> tuple[str, str, str, str]:
+        slug = host.split('.')[0]
+        data, status = await self._board(f"recruitee:{slug}", f"https://{slug}.recruitee.com/api/offers/")
+        if not isinstance(data, dict):
+            return '', '', '', self._gone(status)
+        for offer in data.get('offers') or []:
+            if isinstance(offer, dict) and (
+                urlsplit(str(offer.get('careers_url') or '')).path.rstrip('/') == path.rstrip('/')
+            ):
+                return _recruitee_details(offer), _recruitee_workplace(offer), str(offer.get('location') or ''), 'ok'
+        return '', '', '', 'unavailable'
+
+    async def _smartrecruiters(self, path: str) -> tuple[str, str, str, str]:
+        match = _SMARTRECRUITERS_JOB_RE.match(path)
+        if not match:
+            return '', '', '', 'unavailable'
+        data, status = await self._api(
+            f"https://api.smartrecruiters.com/v1/companies/{match.group(1)}/postings/{match.group(2)}")
+        if not isinstance(data, dict):
+            return '', '', '', self._gone(status)
+        sections = (data.get('jobAd') or {}).get('sections') or {}
+        text = '\n'.join(
+            html_to_text(str(section.get('text') or '')) for section in sections.values() if isinstance(section, dict)
+        )
+        custom = '\n'.join(
+            f"{field.get('fieldLabel')}: {field.get('valueLabel')}" for field in data.get('customField') or []
+            if isinstance(field, dict)
+        )
+        location = data.get('location') or {}
+        workplace = 'remote' if location.get('remote') else 'hybrid' if location.get('hybrid') else ''
+        return '\n'.join(p for p in (custom, text) if p), workplace, str(location.get('fullLocation') or ''), 'ok'
+
+    async def _workable(self, path: str) -> tuple[str, str, str, str]:
+        match = _WORKABLE_JOB_RE.match(path)
+        if not match:
+            return '', '', '', 'unavailable'
+        data, status = await self._api(
+            f"https://apply.workable.com/api/v2/accounts/{match.group(1)}/jobs/{match.group(2)}")
+        if not isinstance(data, dict):
+            return '', '', '', self._gone(status)
+        text = '\n'.join(html_to_text(str(data.get(k) or '')) for k in ('description', 'requirements', 'benefits'))
+        location = data.get('location') or {}
+        place = ', '.join(str(location.get(k)) for k in ('city', 'country') if location.get(k))
+        workplace = 'remote' if data.get('remote') else _workplace_key(data.get('workplace'))
+        return text, workplace, place, 'ok'
+
+    async def _robots_allow(self, url: str) -> Optional[bool]:
+        """robots.txt verdict for our user agent: True/False, or None if robots.txt couldn't be
+        read this run (then the page isn't fetched)."""
+        parts = urlsplit(url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        async with self._locks.setdefault(f"robots:{origin}", asyncio.Lock()):
+            if origin not in self._robots:
+                error_state: dict[str, Any] = {}
+                text = await http_client.get_text(
+                    f"{origin}/robots.txt", headers=BOT_HEADERS, max_retries_override=1, error_state=error_state,
+                )
+                status = error_state.get('status')
+                if text is not None:
+                    rules = urllib.robotparser.RobotFileParser()
+                    rules.parse(text.splitlines())
+                    self._robots[origin] = rules
+                elif status == 200 or (status and 400 <= status < 500 and status != 429):
+                    self._robots[origin] = True  # empty or no robots.txt: everything is allowed
+                else:
+                    self._robots[origin] = None
+        rules = self._robots[origin]
+        if rules is None or rules is True:
+            return rules
+        return rules.can_fetch(ROBOTS_AGENT, url)
+
+    async def _page(self, url: str) -> tuple[str, str, str, str]:
+        allowed = await self._robots_allow(url)
+        if allowed is None:
+            return '', '', '', 'failed'
+        if not allowed:
+            return '', '', '', 'unavailable'
+        error_state: dict[str, Any] = {}
+        page = await http_client.get_text(url, headers=BOT_HEADERS, max_retries_override=1, error_state=error_state)
+        if not page:
+            return '', '', '', self._gone(error_state.get('status'))
+        posting = job_posting_from_page(page)
+        if posting:
+            workplace = 'remote' if 'TELECOMMUTE' in str(posting.get('jobLocationType') or '').upper() else ''
+            places = posting.get('applicantLocationRequirements') or []
+            places = places if isinstance(places, list) else [places]
+            names = ', '.join(str(p.get('name')) for p in places if isinstance(p, dict) and p.get('name'))
+            return html_to_text(str(posting.get('description') or '')), workplace, names, 'ok'
+        main = re.search(r'(?is)<main\b.*?</main>', page) or re.search(r'(?is)<article\b.*?</article>', page)
+        text = html_to_text(main.group(0) if main else page)[:30000]
+        return text, '', '', ('ok' if text else 'unavailable')
+
+
+# ============= MORE SOURCES: REMOTE BOARDS, ARBEITNOW, HACKER NEWS =============
+HIMALAYAS_SEARCH_URL = 'https://himalayas.app/jobs/api/search'
+WWR_FEED_URL = 'https://weworkremotely.com/remote-jobs.rss'
+REMOTEOK_API_URL = 'https://remoteok.com/api'
+ARBEITNOW_API_URLS = {
+    'eu': 'https://www.arbeitnow.com/api/job-board-api',
+    'uk': 'https://www.arbeitnow.co.uk/api/job-board-api',
+}
+HN_SEARCH_BY_DATE_URL = 'https://hn.algolia.com/api/v1/search_by_date'
+
+
+def _rss_items(xml_text: str) -> list[dict[str, str]]:
+    """The <item>s of an RSS feed as {tag: text} (namespaced tags dropped)."""
+    try:
+        root = ElementTree.fromstring(xml_text)
+    except ElementTree.ParseError:
+        return []
+    return [
+        {child.tag: (child.text or '') for child in item if '}' not in child.tag}
+        for item in root.iter('item')
+    ]
+
+
+def _parse_rss_date(value: str) -> Optional[float]:
+    try:
+        return parsedate_to_datetime(value).timestamp()
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def hn_post_header(comment_html: str) -> str:
+    """First line of a "Who is hiring?" post: "Acme | Senior iOS Engineer | Remote (EU) | VISA"."""
+    first = re.split(r'(?i)<p>|\n', comment_html or '', maxsplit=1)[0]
+    return ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', first)).split())
 
 
 # ============= SCRAPER HEALTH TRACKING =============
@@ -933,54 +1458,28 @@ class JobSiteScraper:
         self.seen_titles: dict[str, float] = {}
         # Companies whose job boards are polled directly: {"lever:acme": {"added": ts, ...}}.
         self.watchlist: dict[str, dict] = {}
+        # Jobs that were checked and turned out not remote / no visa sponsorship, so their
+        # postings aren't read again every run: {url id: ts}.
+        self.screened: dict[str, float] = {}
         self.seen_jobs = self.load_seen_jobs()
         # URL ids and company+title keys already handled in this run.
         self.pending_job_ids: set[str] = set()
+        # "remote_or_visa": only remote roles and roles whose posting mentions visa sponsorship
+        # or relocation support are sent (see screen_job). "off": everything that passes the
+        # other filters is sent.
         self.location_filter_mode = str(
-            LOCATION_FILTER_CONFIG.get('location_filter_mode', 'strict_remote_with_exception')
+            LOCATION_FILTER_CONFIG.get('location_filter_mode', 'remote_or_visa')
         ).strip().lower()
-        self.location_remote_terms = coerce_string_list(
-            LOCATION_FILTER_CONFIG.get('location_remote_terms'),
-            [
-                'remote',
-                'work from home',
-                'wfh',
-                'distributed',
-                'anywhere',
-            ]
+        if self.location_filter_mode == 'strict_remote_with_exception':  # the older name
+            self.location_filter_mode = 'remote_or_visa'
+        # Places you can already work: a posting that needs the right to work (or residence)
+        # there is not rejected for it.
+        self.you_can_work_in = compile_phrases(
+            coerce_string_list(LOCATION_FILTER_CONFIG.get('you_can_work_in'), [])
         )
-        self.location_hybrid_terms = coerce_string_list(
-            LOCATION_FILTER_CONFIG.get('location_hybrid_terms'),
-            [
-                'hybrid',
-                '2 days onsite',
-                '3 days onsite',
-                'partially remote',
-            ]
-        )
-        self.location_onsite_terms = coerce_string_list(
-            LOCATION_FILTER_CONFIG.get('location_onsite_terms'),
-            [
-                'onsite',
-                'on-site',
-                'in office',
-                'office based',
-                'on site',
-            ]
-        )
-        self.location_exception_terms = coerce_string_list(
-            LOCATION_FILTER_CONFIG.get('location_exception_terms'),
-            [
-                'visa sponsorship',
-                'sponsorship available',
-                'relocation support',
-                'willing to relocate',
-                'relocation assistance',
-            ]
-        )
-        self.accept_unspecified_location = bool(
-            LOCATION_FILTER_CONFIG.get('accept_unspecified_location', False)
-        )
+        # Full postings read per run for screening (board APIs and job pages); the rest wait
+        # for the next run.
+        self.max_postings_read = max(0, int(LOCATION_FILTER_CONFIG.get('max_postings_read_per_run', 60)))
         # Always-on exclude list (independent of location_filter_mode): drop results whose
         # title/snippet mentions any of these as whole words, ignoring case and punctuation.
         # Whole-word matching keeps "india" from nuking "Indiana"/"Indianapolis".
@@ -1025,12 +1524,16 @@ class JobSiteScraper:
             'google_stopped_early_reason': '',
             'google_last_error': '',
             'jobs_rejected_title': 0,
-            'jobs_rejected_location': 0,
+            'jobs_not_remote_or_visa': 0,
+            'jobs_screened_before': 0,
+            'jobs_sent_visa': 0,
+            'jobs_sent_remote': 0,
+            'postings_read': 0,
+            'postings_unreadable': 0,
             'jobs_excluded_location': 0,
             'jobs_excluded_country': 0,
             'jobs_duplicate_across_sources': 0,
             'jobs_ignored_company': 0,
-            'jobs_accepted_exception': 0,
             'startupjobs_requests': 0,
             'startupjobs_terms_cut_off': 0,
             'google_skipped_schedule': False,
@@ -1048,6 +1551,9 @@ class JobSiteScraper:
             'startupmap_sitemap_jobs': 0,
             'startupmap_candidates': 0,
             'startupmap_last_error': '',
+            'remote_boards_jobs': 0,
+            'arbeitnow_jobs': 0,
+            'hn_posts': 0,
         }
 
     @staticmethod
@@ -1077,6 +1583,7 @@ class JobSiteScraper:
                     state = payload.get('state')
                     self.state = state if isinstance(state, dict) else {}
                     self.seen_titles = self._parse_seen_dict(payload.get('seen_titles'), now)
+                    self.screened = self._parse_seen_dict(payload.get('screened'), now)
                     watchlist = payload.get('watchlist')
                     if isinstance(watchlist, dict):
                         self.watchlist = {
@@ -1098,6 +1605,7 @@ class JobSiteScraper:
                     'version': 2,
                     'seen': self.seen_jobs,
                     'seen_titles': self.seen_titles,
+                    'screened': self.screened,
                     'watchlist': self.watchlist,
                     'state': self.state,
                 }, f)
@@ -1119,6 +1627,8 @@ class JobSiteScraper:
         self.seen_jobs = self._prune(self.seen_jobs, SEEN_JOBS_TTL_DAYS)
         # Shorter window: a company re-posting the same title months later is a new opening.
         self.seen_titles = self._prune(self.seen_titles, SEEN_TITLES_TTL_DAYS)
+        # A posting edited to add visa sponsorship is picked up after this long.
+        self.screened = self._prune(self.screened, SCREENED_TTL_DAYS)
 
     def generate_job_id(self, url: str) -> str:
         # Dedup on the normalized URL alone — it uniquely identifies a posting and is
@@ -1127,12 +1637,6 @@ class JobSiteScraper:
 
     def is_new_job(self, job_id: str) -> bool:
         return job_id not in self.seen_jobs and job_id not in self.pending_job_ids
-
-    def is_duplicate_role(self, title_key: str) -> bool:
-        """Same role at the same company already sent (or queued) via another URL/source."""
-        return bool(title_key) and (
-            title_key in self.seen_titles or title_key in self.pending_job_ids
-        )
 
     def queue_job_id(self, job_id: str):
         self.pending_job_ids.add(job_id)
@@ -1148,37 +1652,6 @@ class JobSiteScraper:
             if title_key:
                 self.seen_titles[title_key] = now
                 self.pending_job_ids.discard(title_key)
-
-    @staticmethod
-    def _contains_any_term(text: str, terms: list[str]) -> bool:
-        return any(term in text for term in terms)
-
-    def classify_location(self, job: dict) -> dict[str, Any]:
-        if self.location_filter_mode != 'strict_remote_with_exception':
-            return {'accepted': True, 'accepted_by_exception': False, 'reason': 'filter_disabled'}
-
-        searchable = self._job_text(job).lower()
-
-        has_remote = self._contains_any_term(searchable, self.location_remote_terms)
-        has_hybrid = self._contains_any_term(searchable, self.location_hybrid_terms)
-        has_onsite = self._contains_any_term(searchable, self.location_onsite_terms)
-        has_exception = self._contains_any_term(searchable, self.location_exception_terms)
-
-        if has_remote:
-            return {'accepted': True, 'accepted_by_exception': False, 'reason': 'remote'}
-        if (has_hybrid or has_onsite) and has_exception:
-            return {
-                'accepted': True,
-                'accepted_by_exception': True,
-                'reason': 'onsite_or_hybrid_with_visa_or_relocation_exception',
-            }
-        if has_hybrid:
-            return {'accepted': False, 'accepted_by_exception': False, 'reason': 'hybrid_without_exception'}
-        if has_onsite:
-            return {'accepted': False, 'accepted_by_exception': False, 'reason': 'onsite_without_exception'}
-        if self.accept_unspecified_location:
-            return {'accepted': True, 'accepted_by_exception': False, 'reason': 'location_unspecified_accepted'}
-        return {'accepted': False, 'accepted_by_exception': False, 'reason': 'location_unspecified_without_exception'}
 
     def matched_exclude_term(self, job: dict) -> Optional[str]:
         """Return the first exclude term appearing as whole words in the title/snippet, else
@@ -1207,63 +1680,28 @@ class JobSiteScraper:
         return True
 
     def location_hint(self, job: dict) -> str:
-        """Short location label for the Telegram message, independent of the filter mode
-        (which may be off). Best-effort from the title+snippet (+ any "• City" suffix that was
-        split off the title) — open the link to confirm."""
-        searchable = self._job_text(job).lower()
+        """Short "Remote · Berlin, Germany" label for the Telegram message, from the board's
+        workplace field or the title/location/snippet. Best effort; open the link to confirm."""
         place = str(job.get('location_text') or '').strip()
-        has_remote = self._contains_any_term(searchable, self.location_remote_terms)
-        has_hybrid = self._contains_any_term(searchable, self.location_hybrid_terms)
-        has_onsite = self._contains_any_term(searchable, self.location_onsite_terms)
-        has_exception = self._contains_any_term(searchable, self.location_exception_terms)
-        if has_remote:
-            label = "Remote"
-        elif has_hybrid:
-            label = "Hybrid"
-        elif has_onsite:
-            label = "Onsite"
-        else:
-            label = ""
-        if place and place.lower() != label.lower():
+        workplace = str(job.get('workplace') or '')
+        if not workplace:
+            head = normalize_for_match(f"{job.get('title', '')} {place} {job.get('description', '')}")
+            head = head.replace(' remote friendly ', ' ')
+            if _first_match(NOT_REMOTE_PATTERNS, head) is None and _REMOTE_WORD_RE.search(head):
+                workplace = 'hybrid' if _HYBRID_RE.search(head) and not _REMOTE_OPTION_RE.search(head) else 'remote'
+            elif _HYBRID_RE.search(head):
+                workplace = 'hybrid'
+            elif _ONSITE_RE.search(head):
+                workplace = 'onsite'
+        label = {'remote': 'Remote', 'hybrid': 'Hybrid', 'onsite': 'On-site'}.get(workplace, '')
+        if place and normalize_for_match(place).strip() != label.lower():
             label = f"{label} · {place}" if label else place
-        label = label or "Location unclear"
-        if has_exception and not label.startswith("Remote"):
-            label += " · visa/relocation"
-        return label
+        return label or "Location unclear"
 
     def log_operational_metrics(self):
-        logger.info(
-            "Operational Metrics:\n"
-            f"  google_queries_available={self.metrics['google_queries_available']}\n"
-            f"  google_queries_executed={self.metrics['google_queries_executed']}\n"
-            f"  google_rate_limited={self.metrics['google_rate_limited']}\n"
-            f"  google_stopped_early_reason={self.metrics['google_stopped_early_reason'] or 'none'}\n"
-            f"  google_last_error={self.metrics['google_last_error'] or 'none'}\n"
-            f"  jobs_rejected_title={self.metrics['jobs_rejected_title']}\n"
-            f"  jobs_rejected_location={self.metrics['jobs_rejected_location']}\n"
-            f"  jobs_excluded_location={self.metrics['jobs_excluded_location']}\n"
-            f"  jobs_excluded_country={self.metrics['jobs_excluded_country']}\n"
-            f"  jobs_duplicate_across_sources={self.metrics['jobs_duplicate_across_sources']}\n"
-            f"  jobs_ignored_company={self.metrics['jobs_ignored_company']}\n"
-            f"  jobs_accepted_exception={self.metrics['jobs_accepted_exception']}\n"
-            f"  startupjobs_requests={self.metrics['startupjobs_requests']}\n"
-            f"  startupjobs_terms_cut_off={self.metrics['startupjobs_terms_cut_off']}\n"
-            f"  google_skipped_schedule={self.metrics['google_skipped_schedule']}\n"
-            f"  google_extra_pages={self.metrics['google_extra_pages']}\n"
-            f"  google_queries_saturated={self.metrics['google_queries_saturated']}\n"
-            f"  boards_watchlist={self.metrics['boards_watchlist']}\n"
-            f"  boards_polled={self.metrics['boards_polled']}\n"
-            f"  boards_failed={self.metrics['boards_failed']}\n"
-            f"  boards_removed={self.metrics['boards_removed']}\n"
-            f"  boards_discovered={self.metrics['boards_discovered']}\n"
-            f"  boards_discovery_queries={self.metrics['boards_discovery_queries']}\n"
-            f"  boards_jobs_scanned={self.metrics['boards_jobs_scanned']}\n"
-            f"  boards_jobs_too_old={self.metrics['boards_jobs_too_old']}\n"
-            f"  startupjobs_last_error={self.metrics['startupjobs_last_error'] or 'none'}\n"
-            f"  startupmap_sitemap_jobs={self.metrics['startupmap_sitemap_jobs']}\n"
-            f"  startupmap_candidates={self.metrics['startupmap_candidates']}\n"
-            f"  startupmap_last_error={self.metrics['startupmap_last_error'] or 'none'}"
-        )
+        logger.info("Operational Metrics:\n" + "\n".join(
+            f"  {key}={value if value not in ('', None) else 'none'}" for key, value in self.metrics.items()
+        ))
 
     def _handle_search_item(
         self,
@@ -1277,6 +1715,10 @@ class JobSiteScraper:
         """Turn one Serper search result into a job and pass it through _consider_job."""
         job_url = normalize_job_url(raw_link or '')
         if not (raw_title or '').strip() or not job_url:
+            return
+        if JOB_BOARDS_CONFIG.get('enabled', False) and board_key_from_url(job_url):
+            # A Greenhouse/Lever/Ashby/Recruitee job: its company is now on the watchlist, and
+            # the board check later in this run reads the job with its full details.
             return
         title, location = split_location_suffix(raw_title)
         title, company = split_title_and_company(title, job_url)
@@ -1296,14 +1738,20 @@ class JobSiteScraper:
         }, site_name, jobs)
 
     def _consider_job(self, job: dict, site_name: str, jobs: list[dict]):
-        """Apply dedup, the country and phrase exclude lists, the title filter, cross-source
-        dedup and the location filter to one job; append it to `jobs` if it passes. Mutates
-        `jobs` and metrics in place."""
+        """Apply the cheap filters to one job: URL dedup, ignore_companies, the country and
+        phrase exclude lists, the title filter, and roles already sent from another source.
+        Jobs that pass are appended to `jobs` as candidates; screen_candidates() then decides
+        (remote / visa sponsorship) which are sent. Mutates `jobs` and metrics in place."""
         title = job['title']
         # Polled board jobs can link to a company careers page; dedup on the board URL.
         job_id = self.generate_job_id(job.get('dedup_url') or job['url'])
 
         if not self.is_new_job(job_id):
+            return
+        if self.location_filter_mode == 'remote_or_visa' and job_id in self.screened:
+            # Checked on an earlier run: not remote and no visa sponsorship.
+            self.metrics['jobs_screened_before'] += 1
+            self.queue_job_id(job_id)
             return
 
         if self.is_ignored_company(job.get('company', ''), job['url']) or (
@@ -1337,7 +1785,7 @@ class JobSiteScraper:
             return
 
         title_key = title_company_key(title, job.get('company', ''))
-        if self.is_duplicate_role(title_key):
+        if title_key and title_key in self.seen_titles:
             self.metrics['jobs_duplicate_across_sources'] += 1
             self.queue_job_id(job_id)
             logger.info(
@@ -1346,29 +1794,90 @@ class JobSiteScraper:
             )
             return
 
-        location_result = self.classify_location(job)
-        if not location_result['accepted']:
-            self.metrics['jobs_rejected_location'] += 1
-            logger.info(
-                f"{site_name}: Rejected by location filter "
-                f"({location_result['reason']}): {title[:120]}"
-            )
-            return
-        if location_result['accepted_by_exception']:
-            self.metrics['jobs_accepted_exception'] += 1
         job['id'] = job_id
         job['title_key'] = title_key
-        job['location_reason'] = location_result['reason']
-        if not job.get('location_hint'):
-            job['location_hint'] = self.location_hint(job)
-        logger.info(
-            f"{site_name}: Accepted: {title[:100]} @ {job.get('company', '')[:40]} "
-            f"[{job['location_hint']}] {job['url']}"
-        )
+        logger.info(f"{site_name}: Candidate: {title[:100]} @ {job.get('company', '')[:40]} {job['url']}")
         jobs.append(job)
         self.queue_job_id(job_id)
-        if title_key:
-            self.queue_job_id(title_key)
+
+    # ============= SCREENING: REMOTE OR VISA SPONSORSHIP =============
+    async def screen_candidates(self, candidates: list[dict]) -> list[dict]:
+        """Decide which candidates are sent. With location_filter_mode "remote_or_visa", read
+        each candidate's full posting where the source didn't include it (board API or the job
+        page, see PostingReader), keep the remote roles and the ones that mention visa
+        sponsorship or relocation support (screen_job), and remember the rejected ones so they
+        aren't read again. Then drop repeats of the same role from other sources and put visa
+        roles first."""
+        site_name = "Screening"
+        accepted: list[dict] = []
+        if self.location_filter_mode != 'remote_or_visa':
+            accepted = list(candidates)
+        else:
+            reader = PostingReader(self.max_postings_read)
+            semaphore = asyncio.Semaphore(6)
+
+            async def screen(job: dict) -> tuple[dict, dict, str]:
+                status = 'ok'
+                if 'details' not in job:
+                    async with semaphore:
+                        text, workplace, place, status = await reader.read(job.get('dedup_url') or job['url'])
+                    if status == 'ok':
+                        job['details'] = text
+                        self.metrics['postings_read'] += 1
+                        if workplace and not job.get('workplace'):
+                            job['workplace'] = workplace
+                        if place and normalize_for_match(place) not in normalize_for_match(job.get('location_text', '')):
+                            job['location_text'] = f"{job.get('location_text', '')} {place}".strip()
+                    else:
+                        self.metrics['postings_unreadable'] += 1
+                return job, screen_job(job, self.you_can_work_in), status
+
+            for job, verdict, status in await asyncio.gather(*(screen(job) for job in candidates)):
+                # The posting's own location (now known) still goes through the region rules.
+                excluded_term = None if job.get('location_is_structured') else self.matched_exclude_term(
+                    {'title': job['title'], 'location_text': job.get('location_text', '')})
+                if verdict['ok'] and not excluded_term:
+                    job['screen'] = verdict
+                    accepted.append(job)
+                    continue
+                if excluded_term:
+                    self.metrics['jobs_excluded_location'] += 1
+                    reason = f"matched '{excluded_term}'"
+                else:
+                    self.metrics['jobs_not_remote_or_visa'] += 1
+                    reason = verdict['reason'] + ('' if status == 'ok' else ' (full posting not readable)')
+                if status != 'failed':  # unreadable this time: try again next run
+                    self.screened[job['id']] = time.time()
+                logger.info(
+                    f"{site_name}: Not sent ({reason}): {job['title'][:80]} @ "
+                    f"{job.get('company', '')[:40]} {job['url']}"
+                )
+
+        jobs: list[dict] = []
+        keys_this_run: set[str] = set()
+        for job in accepted:
+            title_key = job.get('title_key')
+            if title_key and title_key in keys_this_run:
+                self.metrics['jobs_duplicate_across_sources'] += 1
+                logger.info(f"{site_name}: Skipped (same role from another source): {job['title'][:80]}")
+                continue
+            if title_key:
+                keys_this_run.add(title_key)
+                self.queue_job_id(title_key)
+            job['location_hint'] = job.get('location_hint') or self.location_hint(job)
+            kind = (job.get('screen') or {}).get('kind', '')
+            if kind in ('visa', 'relocation'):
+                self.metrics['jobs_sent_visa'] += 1
+            elif kind == 'remote':
+                self.metrics['jobs_sent_remote'] += 1
+            logger.info(
+                f"{site_name}: Accepted ({kind or 'filter off'}): {job['title'][:100]} @ "
+                f"{job.get('company', '')[:40]} [{job['location_hint']}] {job['url']}"
+            )
+            jobs.append(job)
+        # Visa / relocation roles first, then remote; otherwise in source order.
+        jobs.sort(key=lambda j: 0 if (j.get('screen') or {}).get('kind') in ('visa', 'relocation') else 1)
+        return jobs
 
     # ============= SERPER.DEV (GOOGLE RESULTS VIA SINGLE API KEY) =============
     @staticmethod
@@ -1377,9 +1886,11 @@ class JobSiteScraper:
         sites: list[dict],
         negative_terms: list[str],
         only_domains: Optional[set[str]] = None,
+        group_keywords: Optional[dict] = None,
     ) -> list[str]:
         """One combined (site:a OR site:b …) query per keyword per site group. Sites carry an
-        optional `group` (default 1); groups keep each query under Google's ~32-word limit."""
+        optional `group` (default 1); groups keep each query under Google's ~32-word limit. A
+        group listed in `group_keywords` uses its own keywords instead."""
         by_group: dict[int, list[str]] = {}
         for site in sites:
             domain = str(site.get('domain') or '').strip()
@@ -1395,19 +1906,26 @@ class JobSiteScraper:
             for term in negative_terms
             if term and term.lstrip('-').strip()
         )
+        overrides: dict[int, list[str]] = {}
+        for key, value in (group_keywords or {}).items():
+            try:
+                overrides[int(key)] = [str(k) for k in (value if isinstance(value, list) else [value]) if str(k).strip()]
+            except (TypeError, ValueError):
+                continue
         queries = []
-        for keyword in keywords:
-            for group in sorted(by_group):
-                site_clause = "(" + " OR ".join(f"site:{d}" for d in by_group[group]) + ")"
-                query = " ".join(p for p in (keyword, site_clause, negative_clause) if p)
-                words = count_query_words(query)
-                if words > GOOGLE_MAX_QUERY_WORDS:
-                    logger.warning(
-                        f"SerperSearch: query for {keyword} / site group {group} is {words} words; "
-                        f"Google ignores words past ~{GOOGLE_MAX_QUERY_WORDS}, so the last sites in "
-                        "that group may be dropped. Move some sites to another group."
-                    )
-                queries.append(query)
+        pairs = [(keyword, group) for keyword in keywords for group in sorted(by_group) if group not in overrides]
+        pairs += [(keyword, group) for group in sorted(by_group) if group in overrides for keyword in overrides[group]]
+        for keyword, group in pairs:
+            site_clause = "(" + " OR ".join(f"site:{d}" for d in by_group[group]) + ")"
+            query = " ".join(p for p in (keyword, site_clause, negative_clause) if p)
+            words = count_query_words(query)
+            if words > GOOGLE_MAX_QUERY_WORDS:
+                logger.warning(
+                    f"SerperSearch: query for {keyword} / site group {group} is {words} words; "
+                    f"Google ignores words past ~{GOOGLE_MAX_QUERY_WORDS}, so the last sites in "
+                    "that group may be dropped. Move some sites to another group."
+                )
+            queries.append(query)
         return queries
 
     @staticmethod
@@ -1491,7 +2009,8 @@ class JobSiteScraper:
             return min_seconds_between_queries + random.uniform(0.0, jitter_max_seconds)
 
         try:
-            queries = self._build_serper_queries(keywords, sites, negative_terms)
+            queries = self._build_serper_queries(
+                keywords, sites, negative_terms, group_keywords=search_config.get('group_keywords'))
             query_specs = [(query, gl) for query in queries for gl in countries]
             self.metrics['google_queries_available'] = len(query_specs)
 
@@ -1544,7 +2063,8 @@ class JobSiteScraper:
                         link = item.get('link', '')
                         self.watch_company_from_url(link, via='search')
                         netloc = urlsplit(link).netloc.lower()
-                        board = next((name for dom, name in domain_to_name.items() if dom in netloc), 'Search')
+                        board = next((name for dom, name in domain_to_name.items()
+                                      if _host_is(netloc, dom.split('/')[0])), 'Search')
                         self._handle_search_item(
                             item.get('title', ''),
                             link,
@@ -1898,6 +2418,10 @@ class JobSiteScraper:
             'country_code': location.get('country_code') or '',
             'location_is_structured': True,
             'salary': str(item.get('salary') or ''),
+            # Read for screening only (it's never shown, so the API's attribution rule for
+            # displaying it doesn't come into play).
+            'details': html_to_text(str(item.get('description_html') or '')),
+            'workplace': _workplace_key(workplace),
         }, site_name, jobs)
 
     # ============= STARTUPMAP (startupmap.one, no key) =============
@@ -1979,6 +2503,287 @@ class JobSiteScraper:
         )
         return jobs
 
+    # ============= REMOTE BOARDS (Himalayas, We Work Remotely, Remote OK; no keys) =============
+    def _consider_remote_board_job(
+        self, site_name: str, job: dict, regions: list[str], posted_at: Optional[float],
+        max_age_seconds: float, jobs: list[dict],
+    ):
+        """One job from a remote-only board. `regions` are where it can be done from
+        ("USA Only", "United Kingdom"…): it's dropped when every one of them is excluded by the
+        region rules ("Remote USA Only" matches "usa only"), and kept if any is allowed."""
+        title = job.get('title', '')
+        if not title or not job.get('url'):
+            return
+        if posted_at and time.time() - posted_at > max_age_seconds:
+            return
+        if not self.title_passes_filter(title):
+            return  # quietly: most of these boards' jobs aren't mobile roles
+        if not self.is_new_job(self.generate_job_id(job['url'])):
+            return
+        regions = [' '.join(str(r).split()) for r in regions if str(r or '').strip()]
+        allowed = [r for r in regions if not self.matched_exclude_term({'title': f"Remote {r}"})]
+        if regions and not allowed:
+            self.metrics['jobs_excluded_location'] += 1
+            self.queue_job_id(self.generate_job_id(job['url']))
+            logger.info(f"{site_name}: Excluded (remote only in {', '.join(regions)[:80]}): {title[:100]}")
+            return
+        place = ', '.join(regions)
+        if len(place) > 60:
+            place = place[:57].rsplit(',', 1)[0] + ', …'
+        job.update({
+            'description': '',
+            'workplace': 'remote',
+            'location_text': ', '.join(allowed),
+            'location_hint': f"Remote · {place}" if place else 'Remote',
+        })
+        self._consider_job(job, site_name, jobs)
+
+    async def scrape_remote_boards(self) -> list[dict]:
+        """Remote-only job boards with free public feeds: Himalayas (search API), We Work
+        Remotely (RSS) and Remote OK (JSON API). Every job there is remote, so screening keeps
+        it unless the posting needs existing work rights; the region rules still apply to
+        where it can be done from. Alerts link to the board's own page and name the board, as
+        their terms ask."""
+        jobs: list[dict] = []
+        cfg = REMOTE_BOARDS_CONFIG
+        if not cfg.get('enabled', False):
+            return jobs
+        max_age = max(1.0, float(cfg.get('max_job_age_days', 7))) * 86400
+        period_names = {'annual': 'year', 'yearly': 'year', 'monthly': 'month', 'weekly': 'week', 'hourly': 'hour'}
+
+        def positive(value: Any) -> Any:
+            try:
+                return value if float(value) > 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        terms = [str(t).strip() for t in (cfg.get('himalayas_search_terms') or []) if str(t).strip()]
+        if terms:
+            site_name, found_before, failed = "Himalayas", len(jobs), ''
+            for term in terms:
+                error_state: dict[str, Any] = {}
+                data = await http_client.get_json(
+                    HIMALAYAS_SEARCH_URL, params={'q': term, 'sort': 'recent'}, headers=BOT_HEADERS,
+                    max_retries_override=2, fail_fast_on_rate_limit=True, error_state=error_state,
+                )
+                if not isinstance(data, dict):
+                    failed = f"HTTP {error_state.get('status')}: {error_state.get('last_error') or 'no data'}"
+                    break
+                for item in data.get('jobs') or []:
+                    if not isinstance(item, dict):
+                        continue
+                    self.metrics['remote_boards_jobs'] += 1
+                    restrictions = item.get('locationRestrictions') or []
+                    self._consider_remote_board_job(site_name, {
+                        'title': ' '.join(str(item.get('title') or '').split()),
+                        'company': str(item.get('companyName') or ''),
+                        'url': normalize_job_url(str(item.get('guid') or '')),
+                        'source': 'Himalayas',
+                        'details': html_to_text(str(item.get('description') or '')),
+                        'salary': _format_salary(
+                            positive(item.get('minSalary')), positive(item.get('maxSalary')), item.get('currency'),
+                            period_names.get(str(item.get('salaryPeriod') or '').lower(), ''),
+                        ),
+                    }, restrictions if isinstance(restrictions, list) else [], parse_posted_at(item.get('pubDate')),
+                        max_age, jobs)
+                await asyncio.sleep(1.0)
+            self._record_source(site_name, len(jobs) - found_before, failed)
+
+        if cfg.get('we_work_remotely', True):
+            site_name, found_before = "WeWorkRemotely", len(jobs)
+            error_state = {}
+            feed = await http_client.get_text(WWR_FEED_URL, headers=BOT_HEADERS, max_retries_override=2,
+                                              error_state=error_state)
+            items = _rss_items(feed) if feed else []
+            for item in items:
+                self.metrics['remote_boards_jobs'] += 1
+                company, _, role = str(item.get('title') or '').partition(': ')
+                if not role:
+                    company, role = '', company
+                self._consider_remote_board_job(site_name, {
+                    'title': ' '.join(role.split()),
+                    'company': company.strip(),
+                    'url': normalize_job_url(str(item.get('link') or item.get('guid') or '')),
+                    'source': 'We Work Remotely',
+                    'details': html_to_text(str(item.get('description') or '')),
+                }, [item.get('region', '')], _parse_rss_date(str(item.get('pubDate') or '')), max_age, jobs)
+            self._record_source(site_name, len(jobs) - found_before, '' if items else (
+                f"feed HTTP {error_state.get('status')}" if not feed else "feed has no jobs (format changed?)"))
+
+        if cfg.get('remote_ok', True):
+            site_name, found_before = "RemoteOK", len(jobs)
+            error_state = {}
+            data = await http_client.get_json(REMOTEOK_API_URL, headers=BOT_HEADERS, max_retries_override=2,
+                                              fail_fast_on_rate_limit=True, error_state=error_state)
+            listings = [j for j in data[1:] if isinstance(j, dict)] if isinstance(data, list) else []
+            for item in listings:
+                self.metrics['remote_boards_jobs'] += 1
+                self._consider_remote_board_job(site_name, {
+                    'title': ' '.join(str(item.get('position') or '').split()),
+                    'company': str(item.get('company') or ''),
+                    'url': normalize_job_url(str(item.get('url') or '')),
+                    'source': 'Remote OK',
+                    'details': html_to_text(str(item.get('description') or '')),
+                    'salary': _format_salary(positive(item.get('salary_min')), positive(item.get('salary_max')),
+                                             'USD', 'year'),
+                }, [item.get('location', '')], parse_posted_at(item.get('epoch') or item.get('date')), max_age, jobs)
+            self._record_source(site_name, len(jobs) - found_before, '' if listings else (
+                f"HTTP {error_state.get('status')}: {error_state.get('last_error') or 'no data'}"))
+        return jobs
+
+    def _record_source(self, site_name: str, found: int, error: str):
+        if error:
+            health_tracker.record_failure(site_name, error)
+            logger.warning(f"{site_name}: {error}")
+        else:
+            health_tracker.record_success(site_name, found)
+            logger.info(f"{site_name}: Found {found} new candidate jobs")
+
+    # ============= ARBEITNOW (Europe + UK, no key) =============
+    async def scrape_arbeitnow(self) -> list[dict]:
+        """Jobs in Europe and the UK from Arbeitnow's free API, which collects them from
+        companies' own job boards. For each region it reads the "visa sponsorship" list first
+        (those jobs count as visa roles: Arbeitnow lists them as offering it), then the full
+        list (for remote roles and postings that mention visa support themselves), newest
+        first, back to just before the last run."""
+        jobs: list[dict] = []
+        cfg = ARBEITNOW_CONFIG
+        if not cfg.get('enabled', False):
+            return jobs
+        regions = [r for r in coerce_string_list(cfg.get('regions'), ['eu', 'uk']) if r in ARBEITNOW_API_URLS]
+        max_pages = max(1, int(cfg.get('max_pages_per_list', 3)))
+        now = time.time()
+        oldest_wanted = now - max(1.0, float(cfg.get('lookback_days', 2))) * 86400
+        since = max(oldest_wanted, float(self.state.get('arbeitnow_last_ok') or 0) - 2 * 3600)
+
+        all_ok = True
+        for region in regions:
+            site_name = 'Arbeitnow' + ('' if region == 'eu' else f" {region.upper()}")
+            found_before, error = len(jobs), ''
+            for visa_list in (True, False):
+                for page in range(1, max_pages + 1):
+                    params: dict[str, Any] = {'page': page}
+                    if visa_list:
+                        params['visa_sponsorship'] = 'true'
+                    error_state: dict[str, Any] = {}
+                    data = await http_client.get_json(
+                        ARBEITNOW_API_URLS[region], params=params, headers=BOT_HEADERS,
+                        max_retries_override=2, fail_fast_on_rate_limit=True, error_state=error_state,
+                    )
+                    if not isinstance(data, dict):
+                        error = f"HTTP {error_state.get('status')}: {error_state.get('last_error') or 'no data'}"
+                        break
+                    items = [i for i in data.get('data') or [] if isinstance(i, dict)]
+                    self.metrics['arbeitnow_jobs'] += len(items)
+                    for item in items:
+                        created = parse_posted_at(item.get('created_at'))
+                        title = ' '.join(str(item.get('title') or '').split())
+                        if (created and created < oldest_wanted) or not self.title_passes_filter(title):
+                            continue
+                        remote = bool(item.get('remote'))
+                        place = ' '.join(str(item.get('location') or '').split())
+                        self._consider_job({
+                            'title': title,
+                            'company': str(item.get('company_name') or ''),
+                            'url': normalize_job_url(str(item.get('url') or '')),
+                            'source': site_name,
+                            'description': '',
+                            'details': html_to_text(str(item.get('description') or '')),
+                            'workplace': 'remote' if remote else '',
+                            'visa_flag': 'Arbeitnow lists it under visa sponsorship' if visa_list else '',
+                            'location_text': place,
+                            'location_hint': ' · '.join(p for p in ('Remote' if remote else '', place) if p),
+                        }, site_name, jobs)
+                    times = [t for t in (parse_posted_at(i.get('created_at')) for i in items) if t]
+                    if not items or (times and min(times) < since) or not (data.get('links') or {}).get('next'):
+                        break
+                    await asyncio.sleep(1.0)
+                if error:
+                    break
+            all_ok = all_ok and not error
+            self._record_source(site_name, len(jobs) - found_before, error)
+        if all_ok and regions:
+            self.state['arbeitnow_last_ok'] = now
+        return jobs
+
+    # ============= HACKER NEWS "WHO IS HIRING?" (no key) =============
+    async def scrape_hn_hiring(self) -> list[dict]:
+        """Job posts in Hacker News' monthly "Ask HN: Who is hiring?" threads, written by the
+        companies themselves and usually tagged REMOTE / ONSITE / VISA in their first line.
+        Read through HN's free search API (Algolia): the posts made since just before the last
+        run in this month's and last month's threads. The first line is the job title for the
+        title filter; a VISA tag there counts as visa sponsorship."""
+        jobs: list[dict] = []
+        site_name = "HNWhoIsHiring"
+        cfg = HN_CONFIG
+        if not cfg.get('enabled', False):
+            return jobs
+        now = time.time()
+        since = int(max(now - max(1.0, float(cfg.get('lookback_days', 3))) * 86400,
+                        float(self.state.get('hn_last_ok') or 0) - 2 * 3600))
+        error_state: dict[str, Any] = {}
+        data = await http_client.get_json(
+            HN_SEARCH_BY_DATE_URL, params={'tags': 'story,author_whoishiring', 'hitsPerPage': 6},
+            headers=BOT_HEADERS, max_retries_override=2, error_state=error_state,
+        )
+        if not isinstance(data, dict):
+            self._record_source(site_name, 0, f"HTTP {error_state.get('status')}: {error_state.get('last_error') or 'no data'}")
+            return jobs
+        threads = [
+            hit for hit in data.get('hits') or []
+            if isinstance(hit, dict) and 'who is hiring' in str(hit.get('title') or '').lower()
+            and now - float(hit.get('created_at_i') or 0) < 45 * 86400
+        ]
+        error = ''
+        for thread in threads:
+            thread_id = str(thread.get('objectID') or '')
+            for page in range(3):
+                error_state = {}
+                result = await http_client.get_json(
+                    HN_SEARCH_BY_DATE_URL,
+                    params={'tags': f'comment,story_{thread_id}', 'numericFilters': f'created_at_i>{since}',
+                            'hitsPerPage': 500, 'page': page},
+                    headers=BOT_HEADERS, max_retries_override=2, error_state=error_state,
+                )
+                if not isinstance(result, dict):
+                    error = f"HTTP {error_state.get('status')}: {error_state.get('last_error') or 'no data'}"
+                    break
+                for hit in result.get('hits') or []:
+                    if not isinstance(hit, dict) or str(hit.get('parent_id')) != thread_id:
+                        continue  # replies to posts, not job posts
+                    self.metrics['hn_posts'] += 1
+                    self._handle_hn_post(hit, site_name, jobs)
+                if page + 1 >= int(result.get('nbPages') or 1):
+                    break
+            if error:
+                break
+        if not error:
+            self.state['hn_last_ok'] = now
+        self._record_source(site_name, len(jobs), error)
+        return jobs
+
+    def _handle_hn_post(self, hit: dict, site_name: str, jobs: list[dict]):
+        header = hn_post_header(str(hit.get('comment_text') or ''))
+        # Links in the first line are noise in a title: "Acme ( https://acme.com ) | iOS | REMOTE".
+        header = re.sub(r'\(\s*\)', '', re.sub(r'https?://\S+', '', header))
+        header = ' '.join(header.split()).strip(' |')
+        if not header or not self.title_passes_filter(header):
+            return
+        flat = normalize_for_match(header)
+        tagged_visa = bool(re.search(r'\bvisas?\b', flat)) and not re.search(
+            r'\b(?:no|not|without) (?:\w+ )?visas?\b|\bvisas? (?:no|not|none)\b', flat)
+        self._consider_job({
+            'title': header[:160],
+            'company': header.split('|')[0].strip()[:60],
+            'url': f"https://news.ycombinator.com/item?id={hit.get('objectID')}",
+            'source': 'HN Who is hiring',
+            'description': '',
+            'details': html_to_text(str(hit.get('comment_text') or '')),
+            'visa_flag': 'the post is tagged VISA' if tagged_visa else '',
+            'location_text': '',
+        }, site_name, jobs)
+
+
 # ============= TELEGRAM NOTIFICATION =============
 async def _deliver_telegram_message(session, url: str, payload: dict) -> bool:
     """Send a single Telegram message with retry/backoff. Returns True on success."""
@@ -2041,7 +2846,12 @@ async def send_telegram_notification(jobs: list[dict]) -> bool:
                 normalized = fallback
             return html.escape(normalized[:max_length], quote=False)
 
+        kinds = [(job.get('screen') or {}).get('kind', '') for job in jobs]
+        visa_count = sum(k in ('visa', 'relocation') for k in kinds)
+        remote_count = kinds.count('remote')
         header = f"🔔 <b>{len(jobs)} New Job(s) Found!</b>\n"
+        if visa_count or remote_count:
+            header += f"🛂 {visa_count} visa/relocation · 🏠 {remote_count} remote\n"
         header += f"📅 {datetime.now().strftime('%Y-%m-%d %H:%M')}\n"
         header += "─" * 30 + "\n\n"
 
@@ -2056,16 +2866,27 @@ async def send_telegram_notification(jobs: list[dict]) -> bool:
             salary = _escape_text(job.get('salary', ''), 80, fallback='')
             snippet = _escape_text(job.get('description', ''), 200, fallback='')
             url = html.escape(job.get('url', ''), quote=True)
+            screen = job.get('screen') or {}
+            kind = screen.get('kind', '')
+            badge = {'visa': '🛂 ', 'relocation': '✈️ ', 'remote': '🏠 '}.get(kind, '')
 
             # The title links to the posting (required for Startup Jobs API attribution).
             if url:
-                job_text = f"<b>{i}. <a href=\"{url}\">{title}</a></b>\n"
+                job_text = f"<b>{i}. {badge}<a href=\"{url}\">{title}</a></b>\n"
             else:
-                job_text = f"<b>{i}. {title}</b>\n"
+                job_text = f"<b>{i}. {badge}{title}</b>\n"
             if company:
                 job_text += f"🏢 {company}\n"
             if hint:
                 job_text += f"📍 {hint}\n"
+            evidence = _escape_text(screen.get('evidence', ''), 180, fallback='')
+            if kind == 'visa' and evidence:
+                job_text += f"🛂 Visa sponsorship: <i>{evidence}</i>\n"
+            elif kind == 'relocation' and evidence:
+                job_text += f"✈️ Relocation support: <i>{evidence}</i>\n"
+            caveat = _escape_text(screen.get('caveat', ''), 180, fallback='')
+            if caveat:
+                job_text += f"⚠️ Also says: <i>{caveat}</i>\n"
             if salary:
                 job_text += f"💰 {salary}\n"
             if snippet:
@@ -2176,9 +2997,12 @@ def build_status_message(
     rejected_title = metrics.get('jobs_rejected_title', 0)
     if rejected_title:
         lines.append(f"🔤 Rejected by title filter: {rejected_title}")
-    rejected = metrics.get('jobs_rejected_location', 0)
+    sent_visa, sent_remote = metrics.get('jobs_sent_visa', 0), metrics.get('jobs_sent_remote', 0)
+    if sent_visa or sent_remote:
+        lines.append(f"✅ Sent: {sent_visa} visa/relocation · {sent_remote} remote")
+    rejected = metrics.get('jobs_not_remote_or_visa', 0)
     if rejected:
-        lines.append(f"📍 Rejected by location filter: {rejected}")
+        lines.append(f"🛂 Not remote, no visa sponsorship: {rejected}")
     excluded = metrics.get('jobs_excluded_location', 0) + metrics.get('jobs_excluded_country', 0)
     if excluded:
         lines.append(f"🚫 Excluded (location): {excluded}")
@@ -2266,7 +3090,9 @@ async def send_run_status(scraper: 'JobSiteScraper', new_jobs: list[dict], issue
 # ============= CLI ARGUMENT PARSING =============
 def parse_args():
     parser = argparse.ArgumentParser(
-        description='Job Monitor Bot - checks job boards, Google (Serper.dev), StartupMap and Startup Jobs, sends Telegram notifications'
+        description='Job Monitor Bot - checks job boards, Google (Serper.dev), remote boards, Arbeitnow, '
+                    'HN Who is hiring, StartupMap and Startup Jobs for remote and visa-sponsorship roles, '
+                    'sends Telegram notifications'
     )
     parser.add_argument(
         '--dry-run',
@@ -2318,8 +3144,11 @@ def print_dry_run_report(jobs: list[dict], issues: list[str]):
             title = job.get('title', 'Unknown')[:60]
             company = job.get('company', 'Unknown')[:30]
             source = job.get('source', 'Unknown')
+            screen = job.get('screen') or {}
             print(f"  {i}. [{source}] {title}")
-            print(f"     Company: {company}")
+            print(f"     Company: {company} | {job.get('location_hint', '')} | {screen.get('kind') or 'filter off'}")
+            if screen.get('evidence'):
+                print(f"     Evidence: {screen['evidence'][:150]}")
         if len(jobs) > 20:
             print(f"\n  ... and {len(jobs) - 20} more jobs")
     else:
@@ -2345,12 +3174,17 @@ async def main(dry_run: bool = False) -> list[str]:
     try:
         start_time = datetime.now()
         # Sources that link to the company's own posting go first: when the same role also
-        # comes from StartupMap or Startup Jobs, that link wins.
-        new_jobs = await scraper.scrape_serper_search()
+        # comes from an aggregator (StartupMap, Startup Jobs…), that link wins.
+        candidates = await scraper.scrape_serper_search()
         await scraper.discover_board_companies()
-        new_jobs += await scraper.poll_job_boards()
-        new_jobs += await scraper.scrape_startupmap()
-        new_jobs += await scraper.scrape_startup_jobs()
+        candidates += await scraper.poll_job_boards()
+        candidates += await scraper.scrape_hn_hiring()
+        candidates += await scraper.scrape_remote_boards()
+        candidates += await scraper.scrape_arbeitnow()
+        candidates += await scraper.scrape_startupmap()
+        candidates += await scraper.scrape_startup_jobs()
+        # Keep the remote and visa-sponsorship roles (reads full postings where needed).
+        new_jobs = await scraper.screen_candidates(candidates)
         elapsed = (datetime.now() - start_time).total_seconds()
 
         logger.info(f"Scraping completed in {elapsed:.2f} seconds")

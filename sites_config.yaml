@@ -1,5 +1,6 @@
-# Job Monitor runtime configuration: the company job-board and Startup Jobs sources, result
-# filtering, notifications, and HTTP tuning.
+# Job Monitor runtime configuration: the sources (company job boards, remote boards, Arbeitnow,
+# Hacker News, StartupMap, Startup Jobs), result filtering (including the remote / visa
+# sponsorship rule), notifications, and HTTP tuning.
 # (What the bot searches Google for is configured in google_search_sites.yaml — the Serper search.)
 
 # Company job boards, checked directly on every run through their free public APIs
@@ -75,22 +76,95 @@ startup_jobs:
 # and link to the StartupMap page (location, salary and the apply link are there). Link
 # words go through the title filter and the exclude phrases below. Mobile roles there are
 # few (a handful a month), but European.
+# Note: StartupMap gives no description, so with the remote / visa rule below its roles are
+# only sent when the title itself says remote or relocation.
 startupmap:
   enabled: true
   # Only send jobs posted within this many days (the sitemap's date for each job).
   max_job_age_days: 7
 
-# Location filtering for final alert eligibility.
-# remote/onsite/hybrid filtering is DISABLED (mode "off") — every matching result is sent;
-# you open the link and decide. To re-enable remote-first filtering (with a visa/relocation
-# exception), set the mode to "strict_remote_with_exception" (the remote/hybrid/onsite/
-# exception term lists below are only used in that mode).
+# Remote-only job boards with free public feeds (no keys): Himalayas, We Work Remotely and
+# Remote OK. Every job there is remote; the region rules below still apply to where it can be
+# done from ("USA Only", "Remote · United States" are dropped; a job open to several countries
+# is kept if any of them is allowed). Alerts link to the board's page and name the board, as
+# their terms ask.
+remote_boards:
+  enabled: true
+  # Only send jobs posted within this many days.
+  max_job_age_days: 7
+  # Himalayas search: one request per term (newest 20 matches each).
+  himalayas_search_terms:
+    - "iOS"
+    - "React Native"
+    - "Mobile Engineer"
+    - "Mobile Developer"
+  # One request per run each (the newest ~100 jobs).
+  we_work_remotely: true
+  remote_ok: true
+
+# Arbeitnow (https://www.arbeitnow.com and .co.uk) — jobs in Europe and the UK collected from
+# companies' own job boards (Greenhouse, SmartRecruiters, JOIN, Teamtailor, Recruitee…). Free
+# API, no key. For each region the bot reads Arbeitnow's "visa sponsorship" list (every job
+# there counts as a visa role) and its full list (for remote roles and postings that mention
+# visa support themselves), newest first, back to just before the last run.
+arbeitnow:
+  enabled: true
+  regions: ["eu", "uk"]
+  # 300 jobs a page in the EU list, 100 in the UK one; at 2–3 runs a day 1–2 pages cover it.
+  max_pages_per_list: 3
+  # Never look further back than this (e.g. after the bot was off for a while).
+  lookback_days: 2
+
+# Hacker News "Ask HN: Who is hiring?" — the monthly thread where companies post their own
+# openings, usually tagged REMOTE / ONSITE / VISA on the first line (a VISA tag counts as visa
+# sponsorship). Read through HN's free search API, no key.
+hn_whos_hiring:
+  enabled: true
+  # Never look further back than this.
+  lookback_days: 3
+
+# Which roles are sent.
+#   "remote_or_visa": only REMOTE roles, and roles whose posting mentions VISA SPONSORSHIP or
+#     RELOCATION SUPPORT ("we sponsor visas", "visa sponsorship available", "Blue Card",
+#     "relocation package", a VISA tag on Hacker News, Arbeitnow's visa list). On-site and
+#     hybrid roles without that are not sent, nor are postings that say they can't sponsor,
+#     nor remote roles that need an existing right to work / residence somewhere (unless it's
+#     a place listed in you_can_work_in). Visa roles come first in each alert, with the
+#     sentence that mentions it.
+#     To decide, the bot reads each new mobile role's full posting: from the board's public
+#     API (Greenhouse, Lever, Ashby, Recruitee, SmartRecruiters, Workable), the feed itself, or
+#     the job page when its robots.txt allows. Some sites can't be read (LinkedIn, Indeed,
+#     Glassdoor, Bayt, GulfTalent, Wellfound…): those roles are judged on their title and
+#     Google snippet only. Roles found not to qualify are remembered for 14 days
+#     (request → screened_ttl_days) so their postings aren't read again every run.
+#   "off": send every role that passes the other filters.
 location_filter:
-  location_filter_mode: "off"
-  accept_unspecified_location: true
-  # Always-on exclude for Google results, company boards and StartupMap (works regardless of
-  # the mode above; Startup Jobs uses exclude_country_codes below instead): drop any job
-  # whose title, snippet or location contains one of these as whole words. Case and punctuation are ignored, so
+  location_filter_mode: "remote_or_visa"
+  # Places you can already work. A posting that requires the right to work, or residence, in
+  # one of these is not rejected for it ("must be based in Africa", "eligible to work in
+  # Nigeria"). Whole words, case and punctuation ignored.
+  you_can_work_in:
+    - "africa"
+    - "emea"
+    - "nigeria"
+    - "kenya"
+    - "ghana"
+    - "south africa"
+    - "egypt"
+    - "morocco"
+    - "rwanda"
+    - "uganda"
+    - "tanzania"
+    - "ethiopia"
+    - "senegal"
+    - "worldwide"
+    - "anywhere"
+  # Full postings read per run (board APIs and job pages); any beyond that wait for the next run.
+  max_postings_read_per_run: 60
+  # Always-on exclude for Google results, company boards, remote boards, Arbeitnow, Hacker News
+  # and StartupMap (works regardless of the mode above; Startup Jobs uses exclude_country_codes
+  # below instead): drop any job whose title, snippet or location contains one of these as
+  # whole words. Case and punctuation are ignored, so
   # "remote us" matches "Remote (US)", "Remote - US" and "remote, US". Dots count as
   # punctuation too, so "U.S." reads as "u s" — that's why both spellings are listed.
   # Only the title and 2-line Google snippet are checked, not the full posting, so some
@@ -204,6 +278,16 @@ location_filter:
     - "latam remote"
     - "latin america only"
     - "remote latin america"
+    - "remote brazil"
+    - "brazil only"
+    - "remote mexico"
+    - "mexico only"
+    - "remote argentina"
+    - "argentina only"
+    - "remote colombia"
+    - "colombia only"
+    - "remote chile"
+    - "remote peru"
     # --- Remote roles restricted to APAC / Australia / NZ ---
     - "apac only"
     - "remote apac"
@@ -214,6 +298,10 @@ location_filter:
     - "must be based in australia"
     - "anz only"
     - "new zealand only"
+    - "asia only"
+    - "remote asia"
+    - "oceania only"
+    - "remote oceania"
   # Drop jobs by country code (ISO 3166-1 alpha-2) for sources that give one — Startup Jobs
   # and Lever/Recruitee boards. For Startup Jobs this list ALONE decides location
   # (the phrase list above isn't applied), so its Americas, Europe, Africa, Middle East, Japan
@@ -223,29 +311,6 @@ location_filter:
     [IN, PK, BD, LK, NP, BT, MV,
     # Rest of APAC (Japan and Korea are allowed)
      AU, NZ, SG, CN, HK, TW, PH, ID, MY, TH, VN, KH, MN]
-  location_remote_terms:
-    - "remote"
-    - "work from home"
-    - "wfh"
-    - "distributed"
-    - "anywhere"
-  location_hybrid_terms:
-    - "hybrid"
-    - "2 days onsite"
-    - "3 days onsite"
-    - "partially remote"
-  location_onsite_terms:
-    - "onsite"
-    - "on-site"
-    - "in office"
-    - "office based"
-    - "on site"
-  location_exception_terms:
-    - "visa sponsorship"
-    - "sponsorship available"
-    - "relocation support"
-    - "willing to relocate"
-    - "relocation assistance"
 
 # Title filter: only send results whose JOB TITLE contains one of these (whole words, case
 # and punctuation ignored, so "react native" also matches "React-Native"). This drops roles
@@ -318,6 +383,10 @@ title_filter:
   title_exclude_any:
     - "mobile al"         # the city of Mobile, Alabama ("Field Service Engineer - Mobile, AL")
     - "mobile alabama"
+    - "qa"                # testing roles ("QA Automation Engineer (Mobile)")
+    - "quality assurance"
+    - "sdet"
+    - "test automation"
 
 # Heartbeat / failure alerts so silence means "no new jobs", not "the bot broke".
 notifications:
@@ -346,6 +415,8 @@ request:
   # The same role at the same company found via another source/URL (e.g. on Greenhouse via
   # Google and again on Startup Jobs) is skipped if it was sent within this many days.
   seen_titles_ttl_days: 30
+  # Roles found not remote / no visa sponsorship are not re-read for this many days.
+  screened_ttl_days: 14
   telegram_max_retries: 3
   telegram_retry_base_delay: 1.0
   telegram_retry_max_delay: 10.0

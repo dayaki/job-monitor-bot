@@ -28,9 +28,10 @@ settings:
   # Run the Google search at most this often (hours). The workflow runs every 4h; the
   # watched company boards are checked on every run, so Google only needs to catch jobs at
   # companies not on the watchlist yet. 0 = search on every run.
-  # Credits per search = #keywords × #site groups (+1 per extra page) × max(1, #countries).
-  # Here: 3 × 2 = 6 per search → 2 searches/day ≈ 12 credits/day (+ up to 15 a week for
-  # discovery, see sites_config.yaml → job_boards).
+  # Credits per search = one per (keyword, site group) query (+1 per extra page) × max(1,
+  # #countries). Here: 3 keywords × groups 1–2 + 1 keyword × groups 3–5 = 9 per search →
+  # 2 searches/day ≈ 18 credits/day (+ up to 15 a week for discovery, see
+  # sites_config.yaml → job_boards).
   serper_min_hours_between_runs: 12
   # Past day. With searches 12h apart, each window overlaps the previous one.
   serper_time_filter: "qdr:d"        # qdr:h/d/w/m/y = past hour/day/week/month/year ("" = no filter)
@@ -43,6 +44,7 @@ settings:
 # Keywords to search for. Each becomes one query per site group. Use quotes for exact
 # phrases; ("A" OR "B") groups variants into a single query (one credit).
 # Avoid bare single words like Swift: it also matches SWIFT banking/payments roles.
+# (Site groups listed under group_keywords below use their own keywords instead.)
 keywords:
   - '"React Native"'
   - '("iOS Developer" OR "iOS Engineer" OR "Swift Developer" OR "Swift Engineer")'
@@ -125,3 +127,118 @@ sites:
   - domain: "ats.rippling.com"
     name: "Rippling"
     group: 2
+
+  # ===== Groups 3–5: big and regional job boards (US, UK, UAE/Dubai, Europe) =====
+  # Most roles on these are on-site, so they're searched with the keyword under
+  # group_keywords below, which also asks for "visa sponsorship", relocation or remote on
+  # the page. Max 8 sites per group (the keyword is 16 words). LinkedIn, Indeed, Glassdoor,
+  # Bayt, GulfTalent, Naukrigulf, foundit and dubizzle pages can't be read by the bot, so
+  # their roles are judged on the Google snippet.
+  # --- Group 3: big boards (worldwide / US) ---
+  - domain: "linkedin.com/jobs"
+    name: "LinkedIn"
+    group: 3
+
+  - domain: "indeed.com"
+    name: "Indeed"
+    group: 3
+
+  - domain: "glassdoor.com"
+    name: "Glassdoor"
+    group: 3
+
+  - domain: "glassdoor.co.uk"
+    name: "Glassdoor"
+    group: 3
+
+  - domain: "dice.com"
+    name: "Dice"
+    group: 3
+
+  - domain: "builtin.com"
+    name: "Built In"
+    group: 3
+
+  - domain: "welcometothejungle.com"
+    name: "Welcome to the Jungle"
+    group: 3
+
+  - domain: "relocate.me"
+    name: "Relocate.me"
+    group: 3
+
+  # --- Group 4: UK and UAE / Dubai ---
+  - domain: "reed.co.uk"
+    name: "Reed"
+    group: 4
+
+  - domain: "totaljobs.com"
+    name: "Totaljobs"
+    group: 4
+
+  - domain: "cv-library.co.uk"
+    name: "CV-Library"
+    group: 4
+
+  - domain: "bayt.com"
+    name: "Bayt"
+    group: 4
+
+  - domain: "gulftalent.com"
+    name: "GulfTalent"
+    group: 4
+
+  - domain: "naukrigulf.com"
+    name: "Naukrigulf"
+    group: 4
+
+  - domain: "founditgulf.com"
+    name: "foundit Gulf"
+    group: 4
+
+  - domain: "dubizzle.com"
+    name: "dubizzle"
+    group: 4
+
+  # --- Group 5: Europe ---
+  - domain: "stepstone.de"
+    name: "StepStone"
+    group: 5
+
+  - domain: "xing.com"
+    name: "XING"
+    group: 5
+
+  - domain: "eurotechjobs.com"
+    name: "EuroTechJobs"
+    group: 5
+
+  - domain: "germantechjobs.de"
+    name: "GermanTechJobs"
+    group: 5
+
+  - domain: "swissdevjobs.ch"
+    name: "SwissDevJobs"
+    group: 5
+
+  - domain: "landing.jobs"
+    name: "Landing.jobs"
+    group: 5
+
+  - domain: "berlinstartupjobs.com"
+    name: "Berlin Startup Jobs"
+    group: 5
+
+  - domain: "nofluffjobs.com"
+    name: "No Fluff Jobs"
+    group: 5
+
+# Keywords for specific site groups, used instead of the keywords list above. One keyword =
+# one query (1 credit) per search for that group. This one asks Google for mobile roles whose
+# page mentions visa sponsorship, relocation or remote work; the bot then checks what the
+# page (or snippet) actually says.
+group_keywords:
+  3: &regional_keyword
+    - '("iOS" OR "React Native" OR "Mobile Developer" OR "Mobile Engineer") ("visa sponsorship" OR relocation OR remote)'
+  4: *regional_keyword
+  5: *regional_keyword
